@@ -15,8 +15,13 @@ diag_capacity.py
 _issue_*_tmp.md
 HANDOFF.md
 
-# Логи
+# Логи та тимчасові файли роботи
 *.log
+debug/
+empty_runs.txt
+last_alert.txt
+proxy_auth_plugin.zip
+*.bak
 
 # Python
 __pycache__/
@@ -45,7 +50,7 @@ wheels/
 venv/
 ENV/
 env/
-
+local/
 # IDE
 .vscode/
 .idea/
@@ -65,11 +70,10 @@ issues/*
 SKILL.md
 HANDOFF*.md
 REFLECTION_REPORT_*.md
-docs/decisions/
+docs/
 assets/*.excalidraw
 state do видаленя calb.json
 get_real_ids.py
-diag_capacity.py
 manage_issue.py
 .agent/workflows/
 nkon_history.db
