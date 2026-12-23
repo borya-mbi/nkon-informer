@@ -368,62 +368,80 @@ class TelegramNotifier:
             logger.warning(f"⚠️ Помилка при видаленні повідомлення {message_id} у чаті {masked_chat}: {e}")
             return False
 
-    def get_latest_message_ids(self, last_update_id: Optional[int] = None) -> Tuple[Dict[str, int], Optional[int]]:
+    def get_latest_message_ids(self, last_update_id: Optional[int] = None, max_pages: int = 10) -> Tuple[Dict[str, int], Optional[int]]:
         """
-        Неблокуюче отримання останніх message_id по чатах/топіках через getUpdates.
-        При будь-якій помилці (напр. 409 webhook conflict або мережева помилка) логує warning і повертає ({}, last_update_id).
+        Неблокуюче отримання останніх message_id по чатах/топіках через getUpdates з пагінацією.
+        При будь-якій помилці (напр. 409 webhook conflict або мережева помилка) на першій сторінці
+        логує warning і повертає ({}, last_update_id); на наступних — повертає вже зібрані дані.
         """
         bot_token = self.config.get('telegram_bot_token')
         if not bot_token:
             return {}, last_update_id
 
         url = f"https://api.telegram.org/bot{bot_token}/getUpdates"
-        payload: Dict = {
-            "timeout": 0,
-            "allowed_updates": ["channel_post", "message"],
-        }
-        if last_update_id is not None:
-            payload["offset"] = int(last_update_id) + 1
+        current_offset: Optional[int] = int(last_update_id) + 1 if last_update_id is not None else None
+        latest_ids: Dict[str, int] = {}
+        max_update_id: Optional[int] = int(last_update_id) if last_update_id is not None else None
+        pages_limit = max(1, int(max_pages))
 
-        try:
-            response = self.session.post(url, json=payload, timeout=15)
-            result = response.json()
-            if not result.get("ok"):
-                logger.warning(
-                    f"⚠️ getUpdates повернув помилку: {result.get('description')} "
-                    f"(code={result.get('error_code')})"
-                )
-                return {}, last_update_id
+        for page_idx in range(pages_limit):
+            payload: Dict = {
+                "timeout": 0,
+                "limit": 100,
+                "allowed_updates": ["channel_post", "message"],
+            }
+            if current_offset is not None:
+                payload["offset"] = current_offset
 
-            updates = result.get("result") or []
-            latest_ids: Dict[str, int] = {}
-            max_update_id: Optional[int] = int(last_update_id) if last_update_id is not None else None
+            try:
+                response = self.session.post(url, json=payload, timeout=15)
+                result = response.json()
+                if not result.get("ok"):
+                    logger.warning(
+                        f"⚠️ getUpdates повернув помилку: {result.get('description')} "
+                        f"(code={result.get('error_code')})"
+                    )
+                    if page_idx == 0:
+                        return {}, last_update_id
+                    break
 
-            for upd in updates:
-                upd_id = upd.get("update_id")
-                if upd_id is not None:
-                    upd_id_int = int(upd_id)
-                    max_update_id = upd_id_int if max_update_id is None else max(max_update_id, upd_id_int)
+                updates = result.get("result") or []
+                prev_max_update_id = max_update_id
 
-                msg = upd.get("channel_post") or upd.get("message")
-                if not isinstance(msg, dict):
-                    continue
-                chat = msg.get("chat") or {}
-                chat_id = chat.get("id")
-                msg_id = msg.get("message_id")
-                if chat_id is None or msg_id is None:
-                    continue
+                for upd in updates:
+                    upd_id = upd.get("update_id")
+                    if upd_id is not None:
+                        upd_id_int = int(upd_id)
+                        max_update_id = upd_id_int if max_update_id is None else max(max_update_id, upd_id_int)
 
-                thread_id = msg.get("message_thread_id")
-                msg_key = f"{chat_id}_{thread_id}" if thread_id else str(chat_id)
-                msg_id_int = int(msg_id)
-                if msg_id_int > latest_ids.get(msg_key, 0):
-                    latest_ids[msg_key] = msg_id_int
+                    msg = upd.get("channel_post") or upd.get("message")
+                    if not isinstance(msg, dict):
+                        continue
+                    chat = msg.get("chat") or {}
+                    chat_id = chat.get("id")
+                    msg_id = msg.get("message_id")
+                    if chat_id is None or msg_id is None:
+                        continue
 
-            return latest_ids, max_update_id
-        except Exception as e:
-            logger.warning(f"⚠️ Помилка при виклику getUpdates: {e}")
-            return {}, last_update_id
+                    thread_id = msg.get("message_thread_id")
+                    msg_key = f"{chat_id}_{thread_id}" if thread_id else str(chat_id)
+                    msg_id_int = int(msg_id)
+                    if msg_id_int > latest_ids.get(msg_key, 0):
+                        latest_ids[msg_key] = msg_id_int
+
+                if len(updates) < 100 or max_update_id is None or max_update_id == prev_max_update_id:
+                    break
+                current_offset = max_update_id + 1
+            except Exception as e:
+                logger.warning(f"⚠️ Помилка при виклику getUpdates: {e}")
+                if page_idx == 0:
+                    return {}, last_update_id
+                break
+
+        if latest_ids:
+            logger.info(f"🔎 getUpdates: знайдено новіші повідомлення для {len(latest_ids)} чатів/топіків")
+
+        return latest_ids, max_update_id
 
     def _should_notify(self, recipient_config: Dict, has_changes: bool, last_notification_time: Optional[float]) -> tuple:
         """

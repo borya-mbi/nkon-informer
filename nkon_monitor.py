@@ -1168,7 +1168,7 @@ class NkonMonitor:
         }
     
 
-    def run(self, dry_run: bool = False, force_notify: bool = False, no_db: bool = False, no_fetch: bool = False, no_graphs: bool = False, force_stock: bool = False):
+    def run(self, dry_run: bool = False, force_notify: bool = False, no_db: bool = False, no_fetch: bool = False, no_graphs: bool = False, force_stock: bool = False, reanchor: bool = False):
         """
         Основний цикл моніторингу
         
@@ -1330,7 +1330,10 @@ class NkonMonitor:
             }
             last_update_id = self.last_messages.get('_last_update_id')
 
-            fetched_ids, new_update_id = self.telegram.get_latest_message_ids(last_update_id)
+            fetched_ids, new_update_id = self.telegram.get_latest_message_ids(
+                last_update_id,
+                max_pages=1 if dry_run else 10,
+            )
             for k, v in fetched_ids.items():
                 if v > last_known_ids.get(k, 0):
                     last_known_ids[k] = v
@@ -1455,11 +1458,16 @@ class NkonMonitor:
                                 if links_list:
                                     msg_upd += f"\n\n💬 Обговорення: " + " | ".join(links_list)
                         
-                        is_not_last = bool(last_nc_id and last_known_ids.get(msg_key, 0) > int(last_nc_id))
+                        is_not_last = bool(last_nc_id and (reanchor or last_known_ids.get(msg_key, 0) > int(last_nc_id)))
                         if is_not_last:
+                            reason_msg = (
+                                "примусовий --reanchor"
+                                if reanchor and not (last_known_ids.get(msg_key, 0) > int(last_nc_id))
+                                else f"last_known_id={last_known_ids.get(msg_key)}"
+                            )
                             logger.info(
-                                f"📌 Статусне повідомлення {last_nc_id} більше не останнє в {msg_key} "
-                                f"(last_known_id={last_known_ids.get(msg_key)}) — переякорюємо вниз"
+                                f"📌 Статусне повідомлення {last_nc_id} переякорюємо вниз в {msg_key} "
+                                f"({reason_msg})"
                             )
                             if dry_run:
                                 logger.info(
@@ -1667,6 +1675,8 @@ def main():
                         help='Шлях до UTF-8 файлу з текстом ручного оголошення')
     parser.add_argument('--silent', action='store_true',
                         help='Надіслати ручне оголошення без звуку')
+    parser.add_argument('--reanchor', action='store_true',
+                        help='Примусово переякорити статусні повідомлення "Без змін" у кінець чату (видалити старе і надіслати нове)')
     
     args = parser.parse_args()
     
@@ -1686,7 +1696,7 @@ def main():
         )
         return
 
-    monitor.run(dry_run=args.dry_run, force_notify=args.force_notify, no_db=args.no_db, no_fetch=args.no_fetch, no_graphs=args.no_graphs, force_stock=args.force_stock)
+    monitor.run(dry_run=args.dry_run, force_notify=args.force_notify, no_db=args.no_db, no_fetch=args.no_fetch, no_graphs=args.no_graphs, force_stock=args.force_stock, reanchor=args.reanchor)
 
 
 if __name__ == '__main__':
