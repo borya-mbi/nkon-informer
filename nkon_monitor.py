@@ -1323,6 +1323,19 @@ class NkonMonitor:
             new_last_messages = {}
             active_no_changes = {}
             merged_quietly_removed = None
+            last_known_ids = {
+                k: int(v)
+                for k, v in (self.last_messages.get('_last_known_id') or {}).items()
+                if v is not None
+            }
+            last_update_id = self.last_messages.get('_last_update_id')
+
+            fetched_ids, new_update_id = self.telegram.get_latest_message_ids(last_update_id)
+            for k, v in fetched_ids.items():
+                if v > last_known_ids.get(k, 0):
+                    last_known_ids[k] = v
+            if not dry_run and new_update_id is not None:
+                last_update_id = new_update_id
             
             # Спочатку створюємо загальний список товарів для збереження в state
             current_state = {HistoryDB.generate_key(p): p for p in products}
@@ -1370,6 +1383,7 @@ class NkonMonitor:
                         sent = self.telegram.send_telegram_message(msg_full, chat_ids={chat_id}, thread_id=thread_id, dry_run=dry_run)
                         if chat_id in sent:
                             new_last_messages[msg_key] = sent[chat_id]
+                            last_known_ids[msg_key] = max(last_known_ids.get(msg_key, 0), sent[chat_id])
                 
                 # 2. Звіти про зміни
                 elif rpt_type == 'changes':
@@ -1392,7 +1406,9 @@ class NkonMonitor:
 
                         # Нове повідомлення про зміни
                         logger.info(f"📣 Зміни для {msg_key}: надсилаємо звіт")
-                        self.telegram.send_telegram_message(msg_ch, chat_ids={chat_id}, thread_id=thread_id, dry_run=dry_run)
+                        sent_ch = self.telegram.send_telegram_message(msg_ch, chat_ids={chat_id}, thread_id=thread_id, dry_run=dry_run)
+                        if chat_id in sent_ch:
+                            last_known_ids[msg_key] = max(last_known_ids.get(msg_key, 0), sent_ch[chat_id])
                         self.last_notification_time = datetime.now()
                         
                         if not dry_run: time.sleep(2)
@@ -1403,6 +1419,7 @@ class NkonMonitor:
                         sent_st = self.telegram.send_telegram_message(msg_ns, chat_ids={chat_id}, thread_id=thread_id, dry_run=dry_run, disable_notification=True)
                         if chat_id in sent_st:
                             active_no_changes[msg_key] = sent_st[chat_id]
+                            last_known_ids[msg_key] = max(last_known_ids.get(msg_key, 0), sent_st[chat_id])
                     
                     elif reason == "heartbeat" or reason == "force-notify":
                         logger.info(f"🔔 Heartbeat/Force для {msg_key}")
@@ -1419,9 +1436,10 @@ class NkonMonitor:
                         self.last_notification_time = datetime.now()
                         if chat_id in sent_hb:
                             active_no_changes[msg_key] = sent_hb[chat_id]
+                            last_known_ids[msg_key] = max(last_known_ids.get(msg_key, 0), sent_hb[chat_id])
                     
                     else:
-                        # Без змін - тихо редагувати
+                        # Без змін - тихо редагувати (або переякорити вниз, якщо повідомлення вже не останнє)
                         msg_upd = self.telegram.format_telegram_message(rec_changes, include_unchanged=True, is_update=True, show_stock_diffs=True, msg_key=msg_key, header_link=header_link, footer_links=footer_links, stock_cumulative_diffs=self.stock_cumulative_diffs)
                         if not msg_upd:
                             if header_link:
@@ -1437,18 +1455,46 @@ class NkonMonitor:
                                 if links_list:
                                     msg_upd += f"\n\n💬 Обговорення: " + " | ".join(links_list)
                         
-                        success = False
-                        if last_nc_id and not dry_run:
-                            success = self.telegram.edit_telegram_message(chat_id, last_nc_id, msg_upd)
-                            if success:
-                                active_no_changes[msg_key] = last_nc_id
-                        
-                        if not success:
-                            sent_nc = self.telegram.send_telegram_message(msg_upd, chat_ids={chat_id}, thread_id=thread_id, dry_run=dry_run, disable_notification=True)
-                            if chat_id in sent_nc:
+                        is_not_last = bool(last_nc_id and last_known_ids.get(msg_key, 0) > int(last_nc_id))
+                        if is_not_last:
+                            logger.info(
+                                f"📌 Статусне повідомлення {last_nc_id} більше не останнє в {msg_key} "
+                                f"(last_known_id={last_known_ids.get(msg_key)}) — переякорюємо вниз"
+                            )
+                            if dry_run:
+                                logger.info(
+                                    f"[DRY RUN] Надіслали б нове тихе повідомлення 'Без змін' для {msg_key} "
+                                    f"та видалили б старе повідомлення {last_nc_id}"
+                                )
+                            sent_nc = self.telegram.send_telegram_message(
+                                msg_upd,
+                                chat_ids={chat_id},
+                                thread_id=thread_id,
+                                dry_run=dry_run,
+                                disable_notification=True,
+                            )
+                            if chat_id in sent_nc and not dry_run:
+                                self.telegram.delete_telegram_message(chat_id, int(last_nc_id))
                                 active_no_changes[msg_key] = sent_nc[chat_id]
+                                last_known_ids[msg_key] = max(last_known_ids.get(msg_key, 0), sent_nc[chat_id])
+                            elif not dry_run:
+                                active_no_changes[msg_key] = last_nc_id
+                        else:
+                            success = False
+                            if last_nc_id and not dry_run:
+                                success = self.telegram.edit_telegram_message(chat_id, last_nc_id, msg_upd)
+                                if success:
+                                    active_no_changes[msg_key] = last_nc_id
+                            
+                            if not success:
+                                sent_nc = self.telegram.send_telegram_message(msg_upd, chat_ids={chat_id}, thread_id=thread_id, dry_run=dry_run, disable_notification=True)
+                                if chat_id in sent_nc:
+                                    active_no_changes[msg_key] = sent_nc[chat_id]
+                                    last_known_ids[msg_key] = max(last_known_ids.get(msg_key, 0), sent_nc[chat_id])
             
             new_last_messages['_no_changes'] = active_no_changes
+            new_last_messages['_last_known_id'] = last_known_ids
+            new_last_messages['_last_update_id'] = last_update_id
             
             # Оновлюємо глобальний стан тихо видалених з результатів усіх отримувачів
             if merged_quietly_removed is not None:
@@ -1526,7 +1572,8 @@ class NkonMonitor:
     def announce(self, text: str, dry_run: bool = False, silent: bool = False, force_notify: bool = False) -> None:
         """
         Ручна розсилка оголошення в головний канал і всі підлеглі канали/топіки.
-        Не парсить сайт і не змінює state.json, БД або last_messages.
+        Не парсить сайт і не змінює products, quietly_removed, stock_cumulative_diffs,
+        last_notification_time або БД; оновлює лише last_messages['_last_known_id'] у state.json.
         """
         cleaned_text = (text or '').strip()
         if not cleaned_text:
@@ -1543,9 +1590,11 @@ class NkonMonitor:
             for r in settings.RECIPIENTS[1:] if r.get('url')
         ]
 
+        updated_known = False
         for i, recipient in enumerate(settings.RECIPIENTS):
             chat_id = str(recipient['chat_id'])
             thread_id = recipient.get('thread_id')
+            msg_key = f"{chat_id}_{thread_id}" if thread_id else chat_id
             header_link = main_channel_url if i > 0 else None
             footer_links = all_footer_links if i == 0 else None
 
@@ -1554,7 +1603,7 @@ class NkonMonitor:
                 header_link=header_link,
                 footer_links=footer_links,
             )
-            self.telegram.send_telegram_message(
+            sent = self.telegram.send_telegram_message(
                 msg,
                 chat_ids={chat_id},
                 thread_id=thread_id,
@@ -1563,8 +1612,36 @@ class NkonMonitor:
                 parse_mode="HTML",
                 ignore_quiet_hours=force_notify,
             )
+            if chat_id in sent:
+                last_known = self.last_messages.setdefault('_last_known_id', {})
+                last_known[msg_key] = max(int(last_known.get(msg_key, 0)), int(sent[chat_id]))
+                updated_known = True
             if not dry_run and i < len(settings.RECIPIENTS) - 1:
                 time.sleep(1)
+
+        if not dry_run and updated_known:
+            loaded_state = self._load_state()
+            if (loaded_state.get('version') or 0) >= 2:
+                loaded_last_msgs = loaded_state.get('last_messages')
+                if not isinstance(loaded_last_msgs, dict):
+                    loaded_last_msgs = {}
+                loaded_known = loaded_last_msgs.get('_last_known_id')
+                if not isinstance(loaded_known, dict):
+                    loaded_known = {}
+                for k, v in self.last_messages.get('_last_known_id', {}).items():
+                    loaded_known[k] = max(int(loaded_known.get(k, 0)), int(v))
+                loaded_last_msgs['_last_known_id'] = loaded_known
+                loaded_state['last_messages'] = loaded_last_msgs
+                self._save_state(loaded_state)
+            elif not loaded_state:
+                self._save_state({
+                    'products': {},
+                    'last_messages': self.last_messages,
+                    'stock_cumulative_diffs': {},
+                    'last_notification_time': self.last_notification_time.isoformat(),
+                    'quietly_removed': {},
+                    'version': 2,
+                })
 
         logger.info("✅ Розсилку оголошення завершено.")
 

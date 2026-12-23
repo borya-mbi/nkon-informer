@@ -10,7 +10,7 @@ import time
 import hashlib
 import requests
 from datetime import datetime
-from typing import List, Dict, Optional, Set
+from typing import List, Dict, Optional, Set, Tuple
 
 import settings
 from utils import extract_grade, shorten_name, mask_sensitive
@@ -335,6 +335,95 @@ class TelegramNotifier:
         except Exception as e:
             logger.error(f"❌ Помилка при редагуванні в Telegram: {e}")
         return False
+
+    def delete_telegram_message(self, chat_id: str, message_id: int) -> bool:
+        """Видалення повідомлення в Telegram"""
+        bot_token = self.config.get('telegram_bot_token')
+        if not bot_token:
+            return False
+
+        masked_chat = mask_sensitive(str(chat_id))
+        target_chat = chat_id
+        if isinstance(chat_id, str):
+            if (chat_id.startswith('-') and chat_id[1:].isdigit()) or chat_id.isdigit():
+                target_chat = int(chat_id)
+
+        url = f"https://api.telegram.org/bot{bot_token}/deleteMessage"
+        payload = {
+            "chat_id": target_chat,
+            "message_id": int(message_id),
+        }
+        try:
+            response = self.session.post(url, json=payload, timeout=15)
+            result = response.json()
+            if result.get("ok"):
+                logger.info(f"🗑️ Видалено старе повідомлення {message_id} у чаті {masked_chat}")
+                return True
+            logger.warning(
+                f"⚠️ Не вдалося видалити повідомлення {message_id} у чаті {masked_chat}: "
+                f"{result.get('description')}"
+            )
+            return False
+        except Exception as e:
+            logger.warning(f"⚠️ Помилка при видаленні повідомлення {message_id} у чаті {masked_chat}: {e}")
+            return False
+
+    def get_latest_message_ids(self, last_update_id: Optional[int] = None) -> Tuple[Dict[str, int], Optional[int]]:
+        """
+        Неблокуюче отримання останніх message_id по чатах/топіках через getUpdates.
+        При будь-якій помилці (напр. 409 webhook conflict або мережева помилка) логує warning і повертає ({}, last_update_id).
+        """
+        bot_token = self.config.get('telegram_bot_token')
+        if not bot_token:
+            return {}, last_update_id
+
+        url = f"https://api.telegram.org/bot{bot_token}/getUpdates"
+        payload: Dict = {
+            "timeout": 0,
+            "allowed_updates": ["channel_post", "message"],
+        }
+        if last_update_id is not None:
+            payload["offset"] = int(last_update_id) + 1
+
+        try:
+            response = self.session.post(url, json=payload, timeout=15)
+            result = response.json()
+            if not result.get("ok"):
+                logger.warning(
+                    f"⚠️ getUpdates повернув помилку: {result.get('description')} "
+                    f"(code={result.get('error_code')})"
+                )
+                return {}, last_update_id
+
+            updates = result.get("result") or []
+            latest_ids: Dict[str, int] = {}
+            max_update_id: Optional[int] = int(last_update_id) if last_update_id is not None else None
+
+            for upd in updates:
+                upd_id = upd.get("update_id")
+                if upd_id is not None:
+                    upd_id_int = int(upd_id)
+                    max_update_id = upd_id_int if max_update_id is None else max(max_update_id, upd_id_int)
+
+                msg = upd.get("channel_post") or upd.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                chat = msg.get("chat") or {}
+                chat_id = chat.get("id")
+                msg_id = msg.get("message_id")
+                if chat_id is None or msg_id is None:
+                    continue
+
+                thread_id = msg.get("message_thread_id")
+                msg_key = f"{chat_id}_{thread_id}" if thread_id else str(chat_id)
+                msg_id_int = int(msg_id)
+                if msg_id_int > latest_ids.get(msg_key, 0):
+                    latest_ids[msg_key] = msg_id_int
+
+            return latest_ids, max_update_id
+        except Exception as e:
+            logger.warning(f"⚠️ Помилка при виклику getUpdates: {e}")
+            return {}, last_update_id
 
     def _should_notify(self, recipient_config: Dict, has_changes: bool, last_notification_time: Optional[float]) -> tuple:
         """
