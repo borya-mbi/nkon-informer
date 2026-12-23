@@ -1096,7 +1096,7 @@ class NkonMonitor:
                                 else:
                                     key = f"{p['link']}_{p.get('capacity', '0')}"
                                     old_p = self.previous_state.get(key)
-                                    if old_p and old_p.get('stock_status') == 'preorder' and old_p.get('delivery_date'):
+                                    if p['stock_status'] == 'preorder' and old_p and old_p.get('stock_status') == 'preorder' and old_p.get('delivery_date'):
                                         p['delivery_date'] = old_p['delivery_date']
                             
                             # 2. Реальний залишок (чистий HTTP через кошик, без Chrome)

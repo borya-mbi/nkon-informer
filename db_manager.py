@@ -162,14 +162,22 @@ class HistoryDB:
                 continue
 
             # Обробка залишків
-            real_qty = p.get('real_stock', 0)
-            in_stock = real_qty if p['stock_status'] == 'in_stock' else 0
-            preorder = real_qty if p['stock_status'] == 'preorder' else 0
+            real_qty = p.get('real_stock')
             status = p['stock_status']
-
             last_s = last_stocks.get(pid)
-            if not last_s or last_s[0] != in_stock or last_s[1] != preorder or last_s[2] != status:
-                new_stocks.append((pid, in_stock, preorder, status, now))
+
+            if real_qty is None:
+                # Якщо залишок не вдалося отримати (або вимкнено), не затираємо попередній відомий залишок,
+                # якщо статус товару не змінився.
+                if not last_s or last_s[2] != status:
+                    in_stock = None if status == 'in_stock' else 0
+                    preorder = None if status == 'preorder' else 0
+                    new_stocks.append((pid, in_stock, preorder, status, now))
+            else:
+                in_stock = real_qty if status == 'in_stock' else 0
+                preorder = real_qty if status == 'preorder' else 0
+                if not last_s or last_s[0] != in_stock or last_s[1] != preorder or last_s[2] != status:
+                    new_stocks.append((pid, in_stock, preorder, status, now))
 
             # Обробка ціни
             price = p.get('price_value')
