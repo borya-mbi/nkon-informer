@@ -223,18 +223,37 @@ class TelegramNotifier:
                 msg += f"\n\n💬 Обговорення: " + " | ".join(links_list)
         return msg
 
+    def format_announcement_message(self, text: str, header_link: str = None, footer_links: list = None,
+                                    title: str = "Оновлення") -> str:
+        """Форматування ручного оголошення для Telegram."""
+        if header_link:
+            msg = f"[🔋 NKON LiFePO4 Monitor]({header_link})\n\n"
+        else:
+            msg = f"🔋 *NKON LiFePO4 Monitor*\n\n"
+
+        msg += f"📢 *{title}:*\n{text.strip()}\n\n🆕 {datetime.now().strftime('%d.%m.%Y %H:%M:%S')}"
+
+        if footer_links:
+            links_list = [f"[{link.get('name', 'Чат')}]({link['url']})" for link in footer_links if link.get('url')]
+            if links_list:
+                msg += f"\n\n💬 Обговорення: " + " | ".join(links_list)
+        return msg
+
     def send_telegram_message(self, text: str, chat_ids: Set[str] = None, thread_id: int = None, 
                               dry_run: bool = False, disable_notification: bool = False,
-                              parse_mode: Optional[str] = "Markdown") -> Dict[str, int]:
+                              parse_mode: Optional[str] = "Markdown",
+                              ignore_quiet_hours: bool = False) -> Dict[str, int]:
         """Відправлення повідомлення в Telegram групі отримувачів"""
         sent_messages = {}
         bot_token = self.config.get('telegram_bot_token')
         if not bot_token or not chat_ids: 
             if not bot_token: logger.error("Telegram bot token не налаштований")
             return sent_messages
-        
+
+        is_silent = disable_notification or (False if ignore_quiet_hours else self.is_quiet_hours())
+
         if dry_run:
-            logger.info(f"[DRY RUN] Telegram повідомлення для {[mask_sensitive(c) for c in chat_ids]} (silent={disable_notification or self.is_quiet_hours()}):\n{text}")
+            logger.info(f"[DRY RUN] Telegram повідомлення для {[mask_sensitive(c) for c in chat_ids]} (silent={is_silent}):\n{text}")
             return sent_messages
 
         url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
@@ -245,9 +264,6 @@ class TelegramNotifier:
             if isinstance(chat_id, str):
                 if (chat_id.startswith('-') and chat_id[1:].isdigit()) or chat_id.isdigit():
                     target_chat = int(chat_id)
-            
-            # Примусово вимикаємо звук, якщо зараз тихий час
-            is_silent = disable_notification or self.is_quiet_hours()
             
             payload = {
                 "chat_id": target_chat,

@@ -1343,13 +1343,58 @@ class NkonMonitor:
                     self._driver = None
 
 
+    def announce(self, text: str, dry_run: bool = False, silent: bool = False, force_notify: bool = False) -> None:
+        """
+        Ручна розсилка оголошення в головний канал і всі підлеглі канали/топіки.
+        Не парсить сайт і не змінює state.json, БД або last_messages.
+        """
+        cleaned_text = (text or '').strip()
+        if not cleaned_text:
+            logger.error("❌ Текст оголошення порожній. Відправку скасовано.")
+            return
+
+        logger.info("=" * 60)
+        logger.info(f"📢 Розсилка ручного оголошення для {len(settings.RECIPIENTS)} отримувачів")
+        logger.info("=" * 60)
+
+        main_channel_url = settings.RECIPIENTS[0].get('url') if settings.RECIPIENTS else None
+        all_footer_links = [
+            {'url': r['url'], 'name': r.get('name', 'Чат')}
+            for r in settings.RECIPIENTS[1:] if r.get('url')
+        ]
+
+        for i, recipient in enumerate(settings.RECIPIENTS):
+            chat_id = str(recipient['chat_id'])
+            thread_id = recipient.get('thread_id')
+            header_link = main_channel_url if i > 0 else None
+            footer_links = all_footer_links if i == 0 else None
+
+            msg = self.telegram.format_announcement_message(
+                cleaned_text,
+                header_link=header_link,
+                footer_links=footer_links,
+            )
+            self.telegram.send_telegram_message(
+                msg,
+                chat_ids={chat_id},
+                thread_id=thread_id,
+                dry_run=dry_run,
+                disable_notification=silent,
+                ignore_quiet_hours=force_notify,
+            )
+            if not dry_run and i < len(settings.RECIPIENTS) - 1:
+                time.sleep(1)
+
+        logger.info("✅ Розсилку оголошення завершено.")
+
+
 def main():
     """Точка входу"""
     parser = argparse.ArgumentParser(description='NKON LiFePO4 Battery Monitor')
     parser.add_argument('--dry-run', action='store_true', 
                         help='Запуск без відправки Telegram повідомлень (для тестування)')
     parser.add_argument('--force-notify', action='store_true',
-                        help='Примусова нотифікація зі звуком (для тестування)')
+                        help='Примусова нотифікація зі звуком (для тестування або ігнорування тихого часу для --announce)')
     parser.add_argument('--no-db', action='store_true',
                         help='Не записувати дані в базу даних історії (nkon_history.db)')
     parser.add_argument('--no-fetch', action='store_true',
@@ -1358,10 +1403,31 @@ def main():
                         help='Не генерувати графіки історії')
     parser.add_argument('--force-stock', action='store_true',
                         help='Примусово перевіряти реальні залишки через HTTP кошик (ігнорує FETCH_REAL_STOCK=false)')
+    parser.add_argument('--announce', type=str, default=None,
+                        help='Текст ручного оголошення для розсилки без парсингу та зміни state.json/БД')
+    parser.add_argument('--announce-file', type=str, default=None,
+                        help='Шлях до UTF-8 файлу з текстом ручного оголошення')
+    parser.add_argument('--silent', action='store_true',
+                        help='Надіслати ручне оголошення без звуку')
     
     args = parser.parse_args()
     
     monitor = NkonMonitor()
+
+    if args.announce is not None or args.announce_file is not None:
+        if args.announce_file is not None:
+            with open(args.announce_file, 'r', encoding='utf-8') as f:
+                announce_text = f.read()
+        else:
+            announce_text = args.announce
+        monitor.announce(
+            announce_text,
+            dry_run=args.dry_run,
+            silent=args.silent,
+            force_notify=args.force_notify,
+        )
+        return
+
     monitor.run(dry_run=args.dry_run, force_notify=args.force_notify, no_db=args.no_db, no_fetch=args.no_fetch, no_graphs=args.no_graphs, force_stock=args.force_stock)
 
 
