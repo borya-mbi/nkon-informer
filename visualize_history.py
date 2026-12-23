@@ -4,7 +4,7 @@ import logging
 import os
 import hashlib
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
@@ -93,6 +93,99 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             height: 350px;
             width: 100%;
         }
+        .card-header {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            margin-bottom: 14px;
+        }
+        .card-title-group {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 10px;
+        }
+        .card-title-group h3 {
+            margin: 0;
+            color: #cbd5e1;
+            font-weight: 600;
+        }
+        .period-badge {
+            font-size: 0.78rem;
+            color: #94a3b8;
+            background: rgba(15, 23, 42, 0.6);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            border-radius: 999px;
+            padding: 3px 10px;
+        }
+        .range-pills {
+            display: flex;
+            gap: 6px;
+        }
+        .range-pill {
+            appearance: none;
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            background: rgba(15, 23, 42, 0.55);
+            color: #94a3b8;
+            font-family: inherit;
+            font-size: 0.8rem;
+            font-weight: 600;
+            padding: 5px 12px;
+            border-radius: 999px;
+            cursor: pointer;
+            transition: all 0.15s ease;
+        }
+        .range-pill:hover {
+            color: #f8fafc;
+            border-color: rgba(59, 130, 246, 0.5);
+        }
+        .range-pill.active {
+            background: rgba(59, 130, 246, 0.22);
+            border-color: #3b82f6;
+            color: #e2e8f0;
+        }
+        .insights-strip {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+            gap: 10px;
+            margin-bottom: 16px;
+        }
+        .insight-pill {
+            background: rgba(15, 23, 42, 0.5);
+            border: 1px solid rgba(255, 255, 255, 0.06);
+            border-radius: 10px;
+            padding: 10px 12px;
+        }
+        .insight-label {
+            font-size: 0.72rem;
+            color: #94a3b8;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+        }
+        .insight-value {
+            font-size: 1.05rem;
+            font-weight: 700;
+            color: #f8fafc;
+            margin-top: 3px;
+        }
+        .insight-neg { color: #f87171; }
+        .insight-pos { color: #10b981; }
+        .insight-muted { color: #94a3b8; }
+        .empty-state {
+            display: none;
+            align-items: center;
+            justify-content: center;
+            text-align: center;
+            min-height: 220px;
+            color: #94a3b8;
+            font-size: 0.95rem;
+            background: rgba(15, 23, 42, 0.35);
+            border: 1px dashed rgba(255, 255, 255, 0.12);
+            border-radius: 12px;
+            padding: 20px;
+        }
         @media (max-width: 768px) {
             .chart-container { height: 250px; }
             h1 { font-size: 1.2rem; }
@@ -123,9 +216,36 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
 
         <div class="card">
-            <h3 style="margin-top:0; color:#cbd5e1; font-weight:600;">Наявність (шт)</h3>
-            <div class="chart-container">
+            <div class="card-header">
+                <div class="card-title-group">
+                    <h3>Наявність (шт)</h3>
+                    <span class="period-badge" id="stock-period-label">Вікно: 3 міс</span>
+                </div>
+                <div class="range-pills" id="stock-range-pills">
+                    <button type="button" class="range-pill" data-days="7">7д</button>
+                    <button type="button" class="range-pill" data-days="30">30д</button>
+                    <button type="button" class="range-pill active" data-days="90">3 міс</button>
+                </div>
+            </div>
+            <div class="insights-strip" id="stock-insights">
+                <div class="insight-pill">
+                    <div class="insight-label">Зміна за період</div>
+                    <div class="insight-value insight-muted" id="insight-delta">—</div>
+                </div>
+                <div class="insight-pill">
+                    <div class="insight-label">Мін / Макс</div>
+                    <div class="insight-value" id="insight-minmax">—</div>
+                </div>
+                <div class="insight-pill">
+                    <div class="insight-label">Темп продажів</div>
+                    <div class="insight-value insight-muted" id="insight-rate">—</div>
+                </div>
+            </div>
+            <div class="chart-container" id="stock-chart-wrap">
                 <canvas id="stockChart"></canvas>
+            </div>
+            <div class="empty-state" id="stock-empty">
+                Немає даних про залишки за вибраний період
             </div>
         </div>
 
@@ -139,83 +259,248 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     <script>
         const dashboardData = {__DATA__};
-        
+        const fmtNum = (n) => Math.round(n).toLocaleString('uk-UA');
+        const fmtDate = (iso) => {
+            const d = new Date(iso);
+            if (isNaN(d.getTime())) return '';
+            const dd = String(d.getDate()).padStart(2, '0');
+            const mm = String(d.getMonth() + 1).padStart(2, '0');
+            const yyyy = d.getFullYear();
+            return `${dd}.${mm}.${yyyy}`;
+        };
+        const toLocalIso = (ms) => {
+            const d = new Date(ms);
+            const pad = (v) => String(v).padStart(2, '0');
+            return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+        };
+        const stockTotal = (p) => (p.in_stock || 0) + (p.preorder || 0);
+
         // Update stats
-        if(dashboardData.price_history.length > 0) {
-            const lastPrice = dashboardData.price_history[dashboardData.price_history.length-1].y;
+        if (dashboardData.price_history.length > 0) {
+            const lastPrice = dashboardData.price_history[dashboardData.price_history.length - 1].y;
             document.getElementById('current-price').innerText = '€' + lastPrice.toFixed(2);
         }
-        if(dashboardData.stock_history.length > 0) {
-            const lastStock = dashboardData.stock_history[dashboardData.stock_history.length-1];
-            document.getElementById('current-stock').innerText = lastStock.in_stock;
-            document.getElementById('current-preorder').innerText = lastStock.preorder;
+        if (dashboardData.stock_history.length > 0) {
+            const lastStock = dashboardData.stock_history[dashboardData.stock_history.length - 1];
+            document.getElementById('current-stock').innerText = fmtNum(lastStock.in_stock || 0);
+            document.getElementById('current-preorder').innerText = fmtNum(lastStock.preorder || 0);
         }
 
         // Common Chart Defaults
         Chart.defaults.color = '#94a3b8';
         Chart.defaults.font.family = "'Inter', sans-serif";
 
-        // Stock Chart (Stacked Area)
-        const ctxStock = document.getElementById('stockChart').getContext('2d');
-        new Chart(ctxStock, {
-            type: 'line',
-            data: {
-                datasets: [
-                    {
-                        label: 'В наявності',
-                        data: dashboardData.stock_history.map(d => ({x: d.x, y: d.in_stock})),
-                        borderColor: '#10b981',
-                        backgroundColor: 'rgba(16, 185, 129, 0.2)',
-                        fill: true,
-                        stepped: true,
-                        borderWidth: 2,
-                        pointRadius: 0,
-                        pointHoverRadius: 5
-                    },
-                    {
-                        label: 'Передзамовлення',
-                        data: dashboardData.stock_history.map(d => ({x: d.x, y: d.preorder})),
-                        borderColor: '#f59e0b',
-                        backgroundColor: 'rgba(245, 158, 11, 0.2)',
-                        fill: true,
-                        stepped: true,
-                        borderWidth: 2,
-                        pointRadius: 0,
-                        pointHoverRadius: 5
-                    }
-                ]
-            },
-            options: {
-                responsive: true,
-                maintainAspectRatio: false,
-                interaction: {
-                    mode: 'index',
-                    intersect: false,
-                },
-                scales: {
-                    x: {
-                        type: 'time',
-                        time: { tooltipFormat: 'dd.MM.yyyy HH:mm' },
-                        grid: { color: 'rgba(255,255,255,0.05)' }
-                    },
-                    y: {
-                        stacked: true,
-                        beginAtZero: true,
-                        grid: { color: 'rgba(255,255,255,0.05)' }
-                    }
-                },
-                plugins: {
-                    legend: { position: 'top' },
-                    tooltip: {
-                        backgroundColor: 'rgba(15, 23, 42, 0.9)',
-                        titleColor: '#f8fafc',
-                        bodyColor: '#cbd5e1',
-                        borderColor: 'rgba(255,255,255,0.1)',
-                        borderWidth: 1
-                    }
+        // Stock Chart (Stacked Area with Range Selector & Insights)
+        let stockChartInstance = null;
+        const rangeLabels = { 7: '7д', 30: '30д', 90: '3 міс' };
+        const stockHistoryAll = dashboardData.stock_history || [];
+        const stockMeta = dashboardData.stock_meta || {};
+
+        function filterStockByDays(points, rangeDays) {
+            if (!points.length) return [];
+            const lastTs = new Date(points[points.length - 1].x).getTime();
+            const cutoffTs = lastTs - rangeDays * 86400000;
+            const visible = [];
+            let carry = null;
+            for (const p of points) {
+                const ts = new Date(p.x).getTime();
+                if (ts < cutoffTs) {
+                    carry = p;
+                } else {
+                    visible.push(p);
                 }
             }
+            if (carry) {
+                const cutoffIso = toLocalIso(cutoffTs);
+                if (!visible.length || new Date(visible[0].x).getTime() > cutoffTs) {
+                    visible.unshift({
+                        x: cutoffIso,
+                        in_stock: carry.in_stock || 0,
+                        preorder: carry.preorder || 0
+                    });
+                }
+            }
+            return visible;
+        }
+
+        function updateStockInsights(points, rangeDays) {
+            const deltaEl = document.getElementById('insight-delta');
+            const minMaxEl = document.getElementById('insight-minmax');
+            const rateEl = document.getElementById('insight-rate');
+            const periodEl = document.getElementById('stock-period-label');
+
+            const labelPrefix = rangeLabels[rangeDays] || `${rangeDays}д`;
+            const startIso = points.length ? points[0].x : stockMeta.effective_start;
+            const startText = startIso ? fmtDate(startIso) : '';
+            periodEl.innerText = startText ? `Вікно: ${labelPrefix} · з ${startText}` : `Вікно: ${labelPrefix}`;
+
+            if (!points.length) {
+                deltaEl.innerText = '—';
+                deltaEl.className = 'insight-value insight-muted';
+                minMaxEl.innerText = '—';
+                rateEl.innerText = '—';
+                rateEl.className = 'insight-value insight-muted';
+                return;
+            }
+
+            const totals = points.map(stockTotal);
+            const firstTotal = totals[0];
+            const lastTotal = totals[totals.length - 1];
+            const netDelta = lastTotal - firstTotal;
+            const minTotal = Math.min(...totals);
+            const maxTotal = Math.max(...totals);
+
+            if (netDelta < 0) {
+                deltaEl.innerText = `${fmtNum(netDelta)} шт`;
+                deltaEl.className = 'insight-value insight-neg';
+            } else if (netDelta > 0) {
+                deltaEl.innerText = `+${fmtNum(netDelta)} шт`;
+                deltaEl.className = 'insight-value insight-pos';
+            } else {
+                deltaEl.innerText = '0 шт';
+                deltaEl.className = 'insight-value insight-muted';
+            }
+
+            minMaxEl.innerText = minTotal === maxTotal
+                ? `${fmtNum(minTotal)} шт`
+                : `${fmtNum(minTotal)} – ${fmtNum(maxTotal)} шт`;
+
+            let soldTotal = 0;
+            for (let i = 1; i < totals.length; i++) {
+                if (totals[i] < totals[i - 1]) {
+                    soldTotal += totals[i - 1] - totals[i];
+                }
+            }
+            const firstTs = new Date(points[0].x).getTime();
+            const lastTs = new Date(points[points.length - 1].x).getTime();
+            const spanMs = Math.max(0, lastTs - firstTs);
+            if (soldTotal > 0 && spanMs >= 3600000) {
+                if (spanMs >= 86400000) {
+                    const perDay = soldTotal / (spanMs / 86400000);
+                    rateEl.innerText = `~${fmtNum(perDay)} шт/день`;
+                } else {
+                    const perHour = soldTotal / (spanMs / 3600000);
+                    rateEl.innerText = `~${fmtNum(perHour)} шт/год`;
+                }
+                rateEl.className = 'insight-value insight-neg';
+            } else {
+                rateEl.innerText = '—';
+                rateEl.className = 'insight-value insight-muted';
+            }
+        }
+
+        function renderStockChart(rangeDays) {
+            const chartWrap = document.getElementById('stock-chart-wrap');
+            const emptyEl = document.getElementById('stock-empty');
+            const insightsEl = document.getElementById('stock-insights');
+            const pillsEl = document.getElementById('stock-range-pills');
+
+            if (!stockHistoryAll.length) {
+                chartWrap.style.display = 'none';
+                insightsEl.style.display = 'none';
+                pillsEl.style.display = 'none';
+                emptyEl.style.display = 'flex';
+                updateStockInsights([], rangeDays);
+                return;
+            }
+
+            const filtered = filterStockByDays(stockHistoryAll, rangeDays);
+            updateStockInsights(filtered, rangeDays);
+
+            if (!filtered.length) {
+                chartWrap.style.display = 'none';
+                emptyEl.style.display = 'flex';
+                return;
+            }
+
+            chartWrap.style.display = 'block';
+            emptyEl.style.display = 'none';
+
+            const pointRadius = filtered.length <= 30 ? 3 : 0;
+            const ctxStock = document.getElementById('stockChart').getContext('2d');
+            if (stockChartInstance) {
+                stockChartInstance.destroy();
+            }
+
+            stockChartInstance = new Chart(ctxStock, {
+                type: 'line',
+                data: {
+                    datasets: [
+                        {
+                            label: 'В наявності',
+                            data: filtered.map(d => ({ x: d.x, y: d.in_stock || 0 })),
+                            borderColor: '#10b981',
+                            backgroundColor: 'rgba(16, 185, 129, 0.2)',
+                            fill: true,
+                            stepped: true,
+                            borderWidth: 2,
+                            pointRadius: pointRadius,
+                            pointHoverRadius: 5
+                        },
+                        {
+                            label: 'Передзамовлення',
+                            data: filtered.map(d => ({ x: d.x, y: d.preorder || 0 })),
+                            borderColor: '#f59e0b',
+                            backgroundColor: 'rgba(245, 158, 11, 0.2)',
+                            fill: true,
+                            stepped: true,
+                            borderWidth: 2,
+                            pointRadius: pointRadius,
+                            pointHoverRadius: 5
+                        }
+                    ]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    interaction: {
+                        mode: 'index',
+                        intersect: false,
+                    },
+                    scales: {
+                        x: {
+                            type: 'time',
+                            time: { tooltipFormat: 'dd.MM.yyyy HH:mm' },
+                            grid: { color: 'rgba(255,255,255,0.05)' }
+                        },
+                        y: {
+                            stacked: true,
+                            beginAtZero: true,
+                            grid: { color: 'rgba(255,255,255,0.05)' },
+                            ticks: {
+                                callback: function(value) { return fmtNum(value); }
+                            }
+                        }
+                    },
+                    plugins: {
+                        legend: { position: 'top' },
+                        tooltip: {
+                            backgroundColor: 'rgba(15, 23, 42, 0.9)',
+                            titleColor: '#f8fafc',
+                            bodyColor: '#cbd5e1',
+                            borderColor: 'rgba(255,255,255,0.1)',
+                            borderWidth: 1,
+                            callbacks: {
+                                label: function(context) {
+                                    return ` ${context.dataset.label}: ${fmtNum(context.parsed.y)} шт`;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        const pillButtons = document.querySelectorAll('#stock-range-pills .range-pill');
+        pillButtons.forEach(btn => {
+            btn.addEventListener('click', () => {
+                const days = Number(btn.dataset.days);
+                pillButtons.forEach(b => b.classList.remove('active'));
+                btn.classList.add('active');
+                renderStockChart(days);
+            });
         });
+        renderStockChart(90);
 
         // Price Chart (Stepped Line)
         const ctxPrice = document.getElementById('priceChart').getContext('2d');
@@ -279,14 +564,46 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 """
 
 class HistoryVisualizer:
-    def __init__(self, db_path="nkon_history.db"):
+    def __init__(self, db_path="nkon_history.db", stock_start_date=None, stock_window_days=None):
         self.db_path = db_path
         self.ftp_host = settings.FTP_HOST
         self.ftp_user = settings.FTP_USER
         self.ftp_pass = settings.FTP_PASS
         self.ftp_dir = settings.FTP_DIR
+        self.stock_start_date = settings.STOCK_GRAPH_START_DATE if stock_start_date is None else stock_start_date
+        self.stock_window_days = settings.STOCK_GRAPH_WINDOW_DAYS if stock_window_days is None else int(stock_window_days)
         self.output_dir = "html_output"
         os.makedirs(self.output_dir, exist_ok=True)
+
+    def _resolve_stock_cutoff(self, now: datetime):
+        """Повертає (floor_dt, effective_start_dt) для фільтрації графіка залишків."""
+        floor_dt = None
+        raw_start = (self.stock_start_date or "").strip()
+        if raw_start:
+            parsed = None
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+                try:
+                    parsed = datetime.strptime(raw_start, fmt)
+                    break
+                except ValueError:
+                    continue
+            if parsed is None:
+                logger.warning(f"Некоректне значення STOCK_GRAPH_START_DATE={raw_start!r}; обмеження дати вимкнено.")
+            else:
+                floor_dt = parsed
+
+        rolling_dt = (
+            now - timedelta(days=self.stock_window_days)
+            if self.stock_window_days and self.stock_window_days > 0
+            else None
+        )
+
+        if floor_dt is not None and rolling_dt is not None:
+            effective_start_dt = max(floor_dt, rolling_dt)
+        else:
+            effective_start_dt = floor_dt if floor_dt is not None else rolling_dt
+
+        return floor_dt, effective_start_dt
 
     def _inject_statcounter(self, html_content: str) -> str:
         """
@@ -321,8 +638,15 @@ alt="Web Analytics" referrerPolicy="no-referrer-when-downgrade"></a></div></nosc
             return html_content.replace("</body>", statcounter_snippet, 1)
         return html_content
 
-    def extract_data(self, product_ids=None):
+    def extract_data(self, product_ids=None, now: datetime = None):
         """Витягує дані з бази та форматує для Chart.js. Якщо product_ids задано, бере тільки їх."""
+        now = now or datetime.now()
+        now_str = now.strftime('%Y-%m-%dT%H:%M:%S')
+        floor_dt, effective_start_dt = self._resolve_stock_cutoff(now)
+        floor_str = floor_dt.strftime('%Y-%m-%d %H:%M:%S') if floor_dt else None
+        effective_start_str = effective_start_dt.strftime('%Y-%m-%d %H:%M:%S') if effective_start_dt else None
+        effective_start_iso = effective_start_dt.strftime('%Y-%m-%dT%H:%M:%S') if effective_start_dt else None
+
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
@@ -342,31 +666,91 @@ alt="Web Analytics" referrerPolicy="no-referrer-when-downgrade"></a></div></nosc
             p_key = p['product_key']
             graph_id = hashlib.md5(p_key.encode()).hexdigest()[:8]
             
-            # Get Price History
+            # Get Price History (FULL, untouched by stock window filters)
             cursor.execute("SELECT timestamp, price FROM price_history WHERE product_id = ? ORDER BY timestamp ASC", (p_id,))
             price_history = []
             for row in cursor.fetchall():
-                # Chart.js time adapter expects ISO or valid JS dates
                 ts = row['timestamp'].replace(' ', 'T')
                 price_history.append({"x": ts, "y": row['price']})
 
-            # Get Stock History
-            cursor.execute("SELECT timestamp, in_stock_qty, preorder_qty FROM stock_history WHERE product_id = ? ORDER BY timestamp ASC", (p_id,))
+            # Get Stock History (valid non-NULL rows only, respecting start floor & rolling window)
+            if effective_start_str is not None:
+                cursor.execute(
+                    """
+                    SELECT timestamp, in_stock_qty, preorder_qty
+                    FROM stock_history
+                    WHERE product_id = ?
+                      AND in_stock_qty IS NOT NULL
+                      AND preorder_qty IS NOT NULL
+                      AND timestamp >= ?
+                    ORDER BY timestamp ASC
+                    """,
+                    (p_id, effective_start_str),
+                )
+            else:
+                cursor.execute(
+                    """
+                    SELECT timestamp, in_stock_qty, preorder_qty
+                    FROM stock_history
+                    WHERE product_id = ?
+                      AND in_stock_qty IS NOT NULL
+                      AND preorder_qty IS NOT NULL
+                    ORDER BY timestamp ASC
+                    """,
+                    (p_id,),
+                )
             stock_history = []
             for row in cursor.fetchall():
                 ts = row['timestamp'].replace(' ', 'T')
                 stock_history.append({
-                    "x": ts, 
-                    "in_stock": row['in_stock_qty'] or 0, 
-                    "preorder": row['preorder_qty'] or 0
+                    "x": ts,
+                    "in_stock": row['in_stock_qty'],
+                    "preorder": row['preorder_qty'],
                 })
-                
+
+            # Rolling boundary carry-forward ONLY once rolling window advances past floor_dt
+            if effective_start_dt is not None and (floor_dt is None or effective_start_dt > floor_dt):
+                if floor_str is not None:
+                    cursor.execute(
+                        """
+                        SELECT timestamp, in_stock_qty, preorder_qty
+                        FROM stock_history
+                        WHERE product_id = ?
+                          AND in_stock_qty IS NOT NULL
+                          AND preorder_qty IS NOT NULL
+                          AND timestamp < ?
+                          AND timestamp >= ?
+                        ORDER BY timestamp DESC
+                        LIMIT 1
+                        """,
+                        (p_id, effective_start_str, floor_str),
+                    )
+                else:
+                    cursor.execute(
+                        """
+                        SELECT timestamp, in_stock_qty, preorder_qty
+                        FROM stock_history
+                        WHERE product_id = ?
+                          AND in_stock_qty IS NOT NULL
+                          AND preorder_qty IS NOT NULL
+                          AND timestamp < ?
+                        ORDER BY timestamp DESC
+                        LIMIT 1
+                        """,
+                        (p_id, effective_start_str),
+                    )
+                carry_row = cursor.fetchone()
+                if carry_row and (not stock_history or stock_history[0]['x'] > effective_start_iso):
+                    stock_history.insert(0, {
+                        "x": effective_start_iso,
+                        "in_stock": carry_row['in_stock_qty'],
+                        "preorder": carry_row['preorder_qty'],
+                    })
+
             # Extend final points to NOW to draw the graph until current time
-            if price_history:
-                now_str = datetime.now().strftime('%Y-%m-%dT%H:%M:%S')
+            if price_history and price_history[-1]['x'] != now_str:
                 price_history.append({"x": now_str, "y": price_history[-1]['y']})
-            if stock_history:
-                now_str = datetime.now().strftime('%Y-%m-%dT%H:%M:%S')
+            if stock_history and stock_history[-1]['x'] != now_str:
                 last_stock = stock_history[-1].copy()
                 last_stock['x'] = now_str
                 stock_history.append(last_stock)
@@ -377,17 +761,22 @@ alt="Web Analytics" referrerPolicy="no-referrer-when-downgrade"></a></div></nosc
                 "name": p['name'],
                 "url": p['url'],
                 "price_history": price_history,
-                "stock_history": stock_history
+                "stock_history": stock_history,
+                "stock_meta": {
+                    "window_days": self.stock_window_days,
+                    "start_date": (self.stock_start_date or "").strip() or None,
+                    "effective_start": effective_start_iso,
+                },
             }
 
         conn.close()
         return results
 
-    def generate_htmls(self, product_ids=None):
+    def generate_htmls(self, product_ids=None, now: datetime = None):
         """Генерує локальні HTML файли. Якщо product_ids задано, бере тільки їх."""
-        data = self.extract_data(product_ids=product_ids)
+        data = self.extract_data(product_ids=product_ids, now=now)
         generated_files = []
-        now_str = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+        now_str = (now or datetime.now()).strftime("%d.%m.%Y %H:%M:%S")
 
         for p_id, p_data in data.items():
             if not p_data['price_history'] and not p_data['stock_history']:
@@ -395,7 +784,8 @@ alt="Web Analytics" referrerPolicy="no-referrer-when-downgrade"></a></div></nosc
 
             json_data = json.dumps({
                 "price_history": p_data['price_history'],
-                "stock_history": p_data['stock_history']
+                "stock_history": p_data['stock_history'],
+                "stock_meta": p_data['stock_meta'],
             })
 
             html_content = HTML_TEMPLATE.replace(

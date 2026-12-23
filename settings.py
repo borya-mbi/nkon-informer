@@ -41,6 +41,8 @@ FTP_DIR = os.getenv('FTP_DIR', '/')
 VISUALIZATION_BASE_URL = os.getenv('VISUALIZATION_BASE_URL', '')
 GENERATE_GRAPHS = os.getenv('GENERATE_GRAPHS', 'true').lower() == 'true'
 TELEGRAPH_ACCESS_TOKEN = os.getenv('TELEGRAPH_ACCESS_TOKEN', '')
+STOCK_GRAPH_START_DATE = os.getenv('STOCK_GRAPH_START_DATE', '2026-12-23').strip()
+STOCK_GRAPH_WINDOW_DAYS = int(os.getenv('STOCK_GRAPH_WINDOW_DAYS', 90))
 
 # --- Statcounter Analytics ---
 STATCOUNTER_PROJECT = os.getenv('STATCOUNTER_PROJECT', '')
