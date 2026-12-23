@@ -114,6 +114,7 @@ class NkonMonitor:
 
         self.telegram = TelegramNotifier(self.config, self.session)
         self.last_raw_item_count = 0
+        self.last_catalog_has_empty_notice = False
         self.last_fetch_via = None
         self._driver = None
         self.fetcher = None
@@ -254,19 +255,38 @@ class NkonMonitor:
         return self._driver
 
     @staticmethod
+    def _is_empty_catalog_notice(html: str) -> bool:
+        """Перевіряє, чи сторінка містить явне повідомлення Magento про порожню вибірку."""
+        lower = (html or '').lower()
+        return any(
+            marker in lower
+            for marker in (
+                'message info empty',
+                'не можемо знайти товари',
+                "can't find products matching",
+                'we can&#039;t find products matching',
+            )
+        )
+
+    @staticmethod
     def _validate_catalog_html(html: str) -> Optional[str]:
-        soup = BeautifulSoup(html or '', 'html.parser')
-        items = soup.find_all('li', class_='product-item')
-        if not items:
-            return "no product-item cards in catalog HTML"
-        return None
+        """Перевіряє, що повернулась реальна сторінка каталогу Magento/NKON, а не заглушка."""
+        if not html or len(html) < 5000:
+            return f"catalog HTML too short ({len(html or '')} bytes)"
+        lower = html.lower()
+        if 'product-item' in lower or NkonMonitor._is_empty_catalog_notice(html):
+            return None
+        if 'page-wrapper' in lower and 'nkon' in lower:
+            return None
+        return "unexpected catalog HTML (missing Magento/NKON markers)"
 
     def fetch_page(self, url: str) -> str:
         """Завантаження сторінки через ланцюг маршрутів (curl_cffi -> curl -> selenium)."""
         if self.fetcher is None:
             self.fetcher = build_fetcher(self._get_driver, wait_class='product-item')
-        page = self.fetcher.get(url, validate=self._validate_catalog_html)
+        page = self.fetcher.get(url, validate=self._validate_catalog_html, wait_class='product-item')
         self.last_fetch_via = page.via
+        self.last_catalog_has_empty_notice = self._is_empty_catalog_notice(page.html)
         logger.info(f"✅ {url} отримано через {page.via} (HTTP {page.status}, {len(page.html)} bytes)")
         return page.html
 
@@ -301,6 +321,29 @@ class NkonMonitor:
             if local_driver and driver:
                 driver.quit()
             
+    @staticmethod
+    def _extract_delivery_date(soup: BeautifulSoup) -> Optional[str]:
+        """Витягує дату доставки з .ampreorder-observed або за текстовим патерном UA/EN."""
+        date_elem = soup.select_one('.ampreorder-observed')
+        if date_elem:
+            match = re.search(r'(\d{1,2})-(\d{1,2})-(\d{4})', date_elem.get_text())
+            if match:
+                d, m, y = match.groups()
+                return f"{int(d):02d}-{int(m):02d}-{y}"
+
+        # Текстовий fallback, якщо .ampreorder-observed немає в серверному HTML
+        page_text = ' '.join(soup.get_text(' ', strip=True).split())
+        text_match = re.search(
+            r'(?:очікувана\s+дата\s+відправлення|дата\s+відправлення|expected\s+shipping\s+date|estimated\s+shipping\s+date|shipping\s+date)'
+            r'[^0-9]{0,30}(\d{1,2})-(\d{1,2})-(\d{4})',
+            page_text,
+            re.IGNORECASE,
+        )
+        if text_match:
+            d, m, y = text_match.groups()
+            return f"{int(d):02d}-{int(m):02d}-{y}"
+        return None
+
     def _fetch_delivery_date_details(self, url: str, driver=None) -> Optional[str]:
         """
         Отримання дати доставки: спочатку через HTTP-ланцюг (fetcher), Selenium лише як fallback.
@@ -309,16 +352,12 @@ class NkonMonitor:
         try:
             if self.fetcher is None:
                 self.fetcher = build_fetcher(self._get_driver, wait_class='ampreorder-observed')
-            page = self.fetcher.get(url)
+            page = self.fetcher.get(url, wait_class='ampreorder-observed')
             soup = BeautifulSoup(page.html, 'html.parser')
-            date_elem = soup.select_one('.ampreorder-observed')
-            if date_elem:
-                match = re.search(r'(\d{1,2})-(\d{1,2})-(\d{4})', date_elem.get_text())
-                if match:
-                    d, m, y = match.groups()
-                    extracted_date = f"{int(d):02d}-{int(m):02d}-{y}"
-                    logger.info(f"  └── Знайдено дату: {extracted_date} (через {page.via})")
-                    return extracted_date
+            extracted_date = self._extract_delivery_date(soup)
+            if extracted_date:
+                logger.info(f"  └── Знайдено дату: {extracted_date} (через {page.via})")
+                return extracted_date
 
             # Якщо дати немає в серверному HTML, а driver вже передано — спробуємо через нього
             if driver is not None and page.via != 'selenium':
@@ -331,14 +370,10 @@ class NkonMonitor:
                 except Exception:
                     pass
                 soup = BeautifulSoup(driver.page_source, 'html.parser')
-                date_elem = soup.select_one('.ampreorder-observed')
-                if date_elem:
-                    match = re.search(r'(\d{1,2})-(\d{1,2})-(\d{4})', date_elem.get_text())
-                    if match:
-                        d, m, y = match.groups()
-                        extracted_date = f"{int(d):02d}-{int(m):02d}-{y}"
-                        logger.info(f"  └── Знайдено дату: {extracted_date} (через selenium)")
-                        return extracted_date
+                extracted_date = self._extract_delivery_date(soup)
+                if extracted_date:
+                    logger.info(f"  └── Знайдено дату: {extracted_date} (через selenium)")
+                    return extracted_date
 
             logger.info("  └── Дату не знайдено")
             return None
@@ -733,6 +768,8 @@ class NkonMonitor:
         Перевірка статусу наявності товару за текстом кнопки з fallback на CSS-класи.
         """
         for btn in item.find_all('button'):
+            if btn.has_attr('disabled'):
+                continue
             text = ' '.join(btn.get_text(' ', strip=True).split()).lower()
             label = f"{text} {(btn.get('title') or '').lower()}"
             classes = ' '.join(btn.get('class', [])).lower()
@@ -758,16 +795,26 @@ class NkonMonitor:
         if not dry_run and admin:
             if not (os.path.exists(flag) and time.time() - os.path.getmtime(flag) < 3 * 3600):
                 try:
-                    self.telegram.send_telegram_message(f"⚠️ NKON-інформер: {reason}", chat_ids={str(admin)})
-                    with open(flag, 'w', encoding='utf-8') as f:
-                        f.write(datetime.now().isoformat())
+                    sent = self.telegram.send_telegram_message(
+                        f"⚠️ NKON-інформер: {reason}",
+                        chat_ids={str(admin)},
+                        parse_mode=None,
+                    )
+                    if sent:
+                        with open(flag, 'w', encoding='utf-8') as f:
+                            f.write(datetime.now().isoformat())
+                    else:
+                        logger.warning("Alert адміну не доставлено — last_alert.txt не оновлюємо")
                 except Exception as exc:
                     logger.warning(f"Не вдалося надіслати alert адміну: {exc}")
 
     def _sanity_ok(self, products: List[Dict], dry_run: bool = False) -> bool:
         """Запобіжник проти порожнього стану та хибної розсилки."""
         raw = getattr(self, 'last_raw_item_count', 0)
-        if raw == 0:
+        has_empty_notice = getattr(self, 'last_catalog_has_empty_notice', False)
+
+        # 0 карток БЕЗ явного повідомлення Magento про порожній фільтр = зламалась верстка або заглушка
+        if raw == 0 and not has_empty_notice:
             self._abort_run(
                 "На сторінці 0 карток товарів: змінилась верстка або сайт віддав заглушку",
                 dry_run=dry_run,
@@ -777,18 +824,20 @@ class NkonMonitor:
         counter_file = 'empty_runs.txt'
         if not products and len(self.previous_state) >= 3:
             try:
-                n = int(open(counter_file, 'r', encoding='utf-8').read().strip() or 0) + 1 if os.path.exists(counter_file) else 1
+                prev_n = int(open(counter_file, 'r', encoding='utf-8').read().strip() or 0) if os.path.exists(counter_file) else 0
             except Exception:
-                n = 1
-            with open(counter_file, 'w', encoding='utf-8') as f:
-                f.write(str(n))
+                prev_n = 0
+            n = prev_n + 1
+            if not dry_run:
+                with open(counter_file, 'w', encoding='utf-8') as f:
+                    f.write(str(n))
             if n < 3:
                 self._abort_run(
                     f"{raw} карток, але 0 у наявності, спроба {n}/3",
                     dry_run=dry_run,
                 )
                 return False
-        elif os.path.exists(counter_file):
+        elif not dry_run and os.path.exists(counter_file):
             try:
                 os.remove(counter_file)
             except OSError:
@@ -1069,6 +1118,7 @@ class NkonMonitor:
             # --- Per-Recipient Notification Loop ---
             new_last_messages = {}
             active_no_changes = {}
+            merged_quietly_removed = None
             
             # Спочатку створюємо загальний список товарів для збереження в state
             current_state = {HistoryDB.generate_key(p): p for p in products}
@@ -1104,6 +1154,10 @@ class NkonMonitor:
                 # Оновлюємо лічильники залишків та виявляємо зміни для цього отримувача
                 self._update_stock_counters(rec_products, msg_key)
                 rec_changes = self.detect_changes(rec_products)
+                if merged_quietly_removed is None:
+                    merged_quietly_removed = dict(rec_changes.get('quietly_removed', {}))
+                else:
+                    merged_quietly_removed.update(rec_changes.get('quietly_removed', {}))
                 
                 # 1. Повні звіти
                 if rpt_type == 'full':
@@ -1192,9 +1246,9 @@ class NkonMonitor:
             
             new_last_messages['_no_changes'] = active_no_changes
             
-            # Оновлюємо глобальний стан тихо видалених з результатів останньої перевірки
-            if 'rec_changes' in locals() and 'quietly_removed' in rec_changes:
-                self.quietly_removed = rec_changes['quietly_removed']
+            # Оновлюємо глобальний стан тихо видалених з результатів усіх отримувачів
+            if merged_quietly_removed is not None:
+                self.quietly_removed = merged_quietly_removed
 
             # State V2
             state_to_save = {

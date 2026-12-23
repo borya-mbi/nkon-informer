@@ -20,8 +20,12 @@ import settings
 
 logger = logging.getLogger(__name__)
 
-BLOCK_MARKERS = (
+STRICT_BLOCK_MARKERS = (
     "cf-browser-verification",
+    "<title>just a moment",
+)
+
+SOFT_BLOCK_MARKERS = (
     "__cf_chl_",
     "challenge-platform",
     "just a moment...",
@@ -61,10 +65,15 @@ def looks_blocked(html: str) -> Optional[str]:
     if not html:
         return "empty response"
     lower = html.lower()
-    # Ignore very large real catalog/product pages that might mention "captcha" in JS config
+    # Real NKON/Magento pages are large (>25KB) and may embed passive Cloudflare scripts (/cdn-cgi/challenge-platform/...)
+    if len(html) > 25000 and ("page-wrapper" in lower or "product-item" in lower):
+        return None
+    for marker in STRICT_BLOCK_MARKERS:
+        if marker in lower:
+            return marker
     if len(html) > 25000:
         return None
-    for marker in BLOCK_MARKERS:
+    for marker in SOFT_BLOCK_MARKERS:
         if marker in lower:
             return marker
     return None
@@ -168,7 +177,7 @@ class SeleniumRoute:
         self.wait_class = wait_class
         self.wait_timeout = wait_timeout
 
-    def get(self, url: str) -> Page:
+    def get(self, url: str, wait_class: Optional[str] = None) -> Page:
         from selenium.webdriver.common.by import By
         from selenium.webdriver.support.ui import WebDriverWait
         from selenium.webdriver.support import expected_conditions as EC
@@ -176,10 +185,11 @@ class SeleniumRoute:
         driver = self.driver_factory()
         driver.get(url)
         time.sleep(random.uniform(2.0, 4.0))
-        if self.wait_class:
+        effective_wait = wait_class if wait_class is not None else self.wait_class
+        if effective_wait:
             try:
                 WebDriverWait(driver, self.wait_timeout).until(
-                    EC.presence_of_element_located((By.CLASS_NAME, self.wait_class))
+                    EC.presence_of_element_located((By.CLASS_NAME, effective_wait))
                 )
             except Exception:
                 pass
@@ -201,7 +211,12 @@ class ChainedFetcher:
         self.retries = max(1, int(retries))
         self.backoff_s = max(0.1, float(backoff_s))
 
-    def get(self, url: str, validate: Optional[Callable[[str], Optional[str]]] = None) -> Page:
+    def get(
+        self,
+        url: str,
+        validate: Optional[Callable[[str], Optional[str]]] = None,
+        wait_class: Optional[str] = None,
+    ) -> Page:
         if not self.routes:
             raise FetchError("no transport routes configured")
 
@@ -210,7 +225,10 @@ class ChainedFetcher:
             for attempt in range(1, self.retries + 1):
                 self.limiter.wait()
                 try:
-                    page = route.get(url)
+                    if isinstance(route, SeleniumRoute):
+                        page = route.get(url, wait_class=wait_class)
+                    else:
+                        page = route.get(url)
                 except Exception as exc:
                     msg = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
                     failures.append(f"{route.name}#{attempt}: {msg}")
@@ -242,7 +260,7 @@ class ChainedFetcher:
 
 
 def build_fetcher(driver_factory: Optional[Callable] = None, wait_class: Optional[str] = None) -> ChainedFetcher:
-    raw_chain = os.getenv("NKON_TRANSPORT_CHAIN", "curl_cffi,curl,selenium")
+    raw_chain = getattr(settings, "NKON_TRANSPORT_CHAIN", None) or os.getenv("NKON_TRANSPORT_CHAIN", "curl_cffi,curl,selenium")
     names = [n.strip().lower() for n in raw_chain.split(",") if n.strip()]
 
     routes = []

@@ -224,7 +224,8 @@ class TelegramNotifier:
         return msg
 
     def send_telegram_message(self, text: str, chat_ids: Set[str] = None, thread_id: int = None, 
-                              dry_run: bool = False, disable_notification: bool = False) -> Dict[str, int]:
+                              dry_run: bool = False, disable_notification: bool = False,
+                              parse_mode: Optional[str] = "Markdown") -> Dict[str, int]:
         """Відправлення повідомлення в Telegram групі отримувачів"""
         sent_messages = {}
         bot_token = self.config.get('telegram_bot_token')
@@ -251,10 +252,11 @@ class TelegramNotifier:
             payload = {
                 "chat_id": target_chat,
                 "text": text,
-                "parse_mode": "Markdown",
                 "disable_web_page_preview": True,
                 "disable_notification": is_silent
             }
+            if parse_mode:
+                payload["parse_mode"] = parse_mode
             if thread_id:
                 payload["message_thread_id"] = thread_id
                 
@@ -311,7 +313,8 @@ class TelegramNotifier:
             return True, "no_quiet"
             
         # Якщо Quiet mode включений, перевіряємо кулдаун для Heartbeat
-        heartbeat_hours = recipient_config.get('heartbeat_interval_hours', settings.DEFAULT_HEARTBEAT_INTERVAL)
+        default_hb = getattr(settings, 'DEFAULT_HEARTBEAT_INTERVAL', 24)
+        heartbeat_hours = recipient_config.get('heartbeat_interval_hours', default_hb)
         
         if last_notification_time is None:
             return True, "first_run"

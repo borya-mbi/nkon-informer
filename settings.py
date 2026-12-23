@@ -58,6 +58,7 @@ except json.JSONDecodeError:
     RECIPIENTS = []
 
 # --- Smart Heartbeat ---
+DEFAULT_HEARTBEAT_INTERVAL = int(os.getenv('DEFAULT_HEARTBEAT_INTERVAL', 24))
 _hb_times = os.getenv('HEARTBEAT_TIMES', '8:00').split(',')
 HEARTBEAT_TIMES = []
 for t in _hb_times:

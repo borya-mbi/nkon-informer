@@ -18,7 +18,7 @@ import settings
 
 def _run_cmd(cmd):
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, errors="replace")
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=20, errors="replace")
         return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
     except Exception as exc:
         return -1, "", str(exc)
