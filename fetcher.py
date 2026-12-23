@@ -140,6 +140,7 @@ class SystemCurlRoute:
             self.curl_bin,
             "-sS",
             "-L",
+            "--compressed",
             "--max-time",
             str(self.timeout),
             "-H",
@@ -148,10 +149,20 @@ class SystemCurlRoute:
             f"\n{marker}:%{{http_code}}",
             url,
         ]
+        env = None
         proxy = _proxy_url()
         if proxy:
-            cmd.extend(["-x", proxy])
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            # Через змінні середовища, а не -x: так пароль не видно в `ps` і в логах помилок.
+            env = dict(os.environ, https_proxy=proxy, http_proxy=proxy)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=self.timeout + 10,
+        )
         if proc.returncode != 0:
             err = (proc.stderr or "").strip().splitlines()
             raise RuntimeError(err[0] if err else f"curl exited with {proc.returncode}")

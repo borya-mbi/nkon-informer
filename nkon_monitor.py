@@ -17,13 +17,14 @@ import argparse
 import shutil
 import copy
 from logging.handlers import RotatingFileHandler
-from typing import List, Dict, Optional, Set
+from typing import List, Dict, Optional, Set, Tuple
 from datetime import datetime
+from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 
 import settings
 from db_manager import HistoryDB
-from fetcher import FetchError, build_fetcher
+from fetcher import CurlCffiRoute, FetchError, _proxy_url, build_fetcher
 from utils import clean_price, extract_capacity, shorten_name, mask_sensitive, extract_grade
 from telegram_notifier import TelegramNotifier
 try:
@@ -117,6 +118,7 @@ class NkonMonitor:
         self.last_catalog_has_empty_notice = False
         self.last_fetch_via = None
         self._driver = None
+        self._driver_error = None
         self.fetcher = None
         
 
@@ -249,9 +251,20 @@ class NkonMonitor:
         return driver
 
     def _get_driver(self):
-        """Лінивий запуск Selenium драйвера (створюється лише коли реально потрібен)."""
+        """Лінивий запуск Selenium драйвера (створюється лише коли реально потрібен).
+
+        Якщо Chrome не запустився один раз, у цьому запуску більше не пробуємо:
+        інакше кожен товар і кожен маршрут знову чекатиме на зламаний Chrome.
+        """
         if self._driver is None:
-            self._driver = self._init_driver()
+            if self._driver_error:
+                raise RuntimeError(f"Chrome недоступний у цьому запуску: {self._driver_error}")
+            try:
+                self._driver = self._init_driver()
+            except Exception as exc:
+                self._driver_error = (str(exc).splitlines() or [type(exc).__name__])[0][:200]
+                logger.error(f"❌ Chrome не запустився: {self._driver_error}")
+                raise
         return self._driver
 
     @staticmethod
@@ -344,23 +357,27 @@ class NkonMonitor:
             return f"{int(d):02d}-{int(m):02d}-{y}"
         return None
 
-    def _fetch_delivery_date_details(self, url: str, driver=None) -> Optional[str]:
+    def _fetch_delivery_date_details(self, url: str, driver=None, html: Optional[str] = None) -> Optional[str]:
         """
-        Отримання дати доставки: спочатку через HTTP-ланцюг (fetcher), Selenium лише як fallback.
+        Отримання дати доставки: спочатку з переданого HTML або через HTTP-ланцюг (fetcher), Selenium лише як fallback.
         """
         logger.info(f"Отримання дати доставки із {url}")
         try:
-            if self.fetcher is None:
-                self.fetcher = build_fetcher(self._get_driver, wait_class='ampreorder-observed')
-            page = self.fetcher.get(url, wait_class='ampreorder-observed')
-            soup = BeautifulSoup(page.html, 'html.parser')
+            via = "cached"
+            if html is None:
+                if self.fetcher is None:
+                    self.fetcher = build_fetcher(self._get_driver, wait_class='ampreorder-observed')
+                page = self.fetcher.get(url, wait_class='ampreorder-observed')
+                html = page.html
+                via = page.via
+            soup = BeautifulSoup(html, 'html.parser')
             extracted_date = self._extract_delivery_date(soup)
             if extracted_date:
-                logger.info(f"  └── Знайдено дату: {extracted_date} (через {page.via})")
+                logger.info(f"  └── Знайдено дату: {extracted_date} (через {via})")
                 return extracted_date
 
             # Якщо дати немає в серверному HTML, а driver вже передано — спробуємо через нього
-            if driver is not None and page.via != 'selenium':
+            if driver is not None and via != 'selenium':
                 driver.get(url)
                 try:
                     WebDriverWait(driver, 10).until(
@@ -380,279 +397,267 @@ class NkonMonitor:
         except Exception as e:
             logger.warning(f"  └── Не вдалося отримати дату доставки: {str(e).splitlines()[0]}")
             return None
-    
-    def _probe_qty(self, driver, qty: int) -> tuple:
+
+    CART_URL = "https://www.nkon.nl/ua/checkout/cart/"
+    CART_STOCK_PATTERNS = (
+        r'only\s+(\d+)\s+left',
+        r'most\s+you\s+can\s+purchase\s+is\s+(\d+)',
+        r'максимальна\s+кількість\s+.*?\s+(\d+)',
+        r'залишилося\s+лише\s+(\d+)',
+    )
+    CART_UNAVAILABLE_MARKERS = (
+        'запитана кількість недоступна',
+        'запитаної кількості немає',
+        'requested qty is not available',
+        'requested quantity is not available',
+        'немає в наявності',
+        'out of stock',
+    )
+
+    @classmethod
+    def _extract_cart_stock_from_html(cls, html: str) -> Tuple[Optional[int], List[str]]:
+        """Витягує точний залишок і список повідомлень про помилки зі сторінки кошика."""
+        soup = BeautifulSoup(html or '', 'html.parser')
+        messages: List[str] = []
+        for el in soup.select('.message-error, .mage-error, .message.error, .cart.item.message.error, .item-msg.error'):
+            txt = ' '.join(el.get_text(' ', strip=True).split())
+            if txt and txt not in messages:
+                messages.append(txt)
+
+        for msg in messages:
+            for pat in cls.CART_STOCK_PATTERNS:
+                m = re.search(pat, msg, re.IGNORECASE)
+                if m:
+                    return int(m.group(1)), messages
+
+        full_text = ' '.join(soup.get_text(' ', strip=True).split())
+        for pat in cls.CART_STOCK_PATTERNS:
+            m = re.search(pat, full_text, re.IGNORECASE)
+            if m:
+                return int(m.group(1)), messages
+
+        return None, messages
+
+    @staticmethod
+    def _pick_required_form_options(form) -> Dict[str, str]:
+        """Підбирає значення для обов'язкових <select> у формі додавання в кошик."""
+        extra: Dict[str, str] = {}
+        priority_keywords = ('busbar', 'шини', 'шин', 'так', 'yes')
+        negative_patterns = (r'\bні\b', r'\bбез\b', r'\bno\b', r'\bnone\b', r'не потрібні')
+
+        for sel in form.find_all('select'):
+            name = sel.get('name')
+            if not name:
+                continue
+            options = [opt for opt in sel.find_all('option') if (opt.get('value') or '').strip()]
+            if not options:
+                continue
+
+            chosen = None
+            for opt in options:
+                txt = opt.get_text(' ', strip=True).lower()
+                if any(kw in txt for kw in priority_keywords) and not any(re.search(p, txt) for p in negative_patterns):
+                    chosen = opt.get('value')
+                    break
+            if chosen is None:
+                chosen = options[0].get('value')
+            extra[name] = chosen
+        return extra
+
+    def _get_http_cart_session(self):
+        """Повертає curl_cffi.Session (перевикористовує сесію з CurlCffiRoute або створює нову)."""
+        if self.fetcher:
+            for route in self.fetcher.routes:
+                if isinstance(route, CurlCffiRoute) and getattr(route, 'session', None) is not None:
+                    return route.session
+        from curl_cffi import requests as cffi_requests
+        sess = cffi_requests.Session(impersonate='chrome')
+        proxy = _proxy_url()
+        if proxy:
+            sess.proxies = {'http': proxy, 'https': proxy}
+        return sess
+
+    def _fetch_real_stock(self, url: str, prev_stock: Optional[int] = None, product_html: Optional[str] = None) -> Optional[int]:
         """
-        Один пробний запит з qty.
-        Повертає: ('error', int), ('success', None), або ('silence', None).
+        Отримання реального залишку по HTTP через кошик NKON (curl_cffi, без Chrome):
+        1) Додає 1 шт. у кошик.
+        2) Оновлює кількість у кошику на 30000 через updatePost.
+           - Якщо Magento повертає 'only N left' (типово для preorder) — маємо точний залишок за 1 запит.
+           - Якщо повертає 'Запитана кількість недоступна' без числа (типово для in_stock) —
+             виконує швидкий HTTP бінарний пошук прямо в кошику (з підказкою prev_stock).
+        3) Очищає кошик (qty=0) у finally.
         """
+        logger.info(f"Отримання реального залишку (HTTP кошик): {url}")
+        headers = {'Accept-Language': 'uk-UA,uk;q=0.9,en;q=0.8'}
+        post_headers = {**headers, 'Referer': url, 'Origin': 'https://www.nkon.nl'}
+        cart_headers = {**headers, 'Referer': self.CART_URL, 'Origin': 'https://www.nkon.nl'}
+
         try:
-            qty_input = driver.find_element(By.NAME, "qty")
-            qty_input.clear()
-            qty_input.send_keys(str(qty))
-            # Пауза, щоб сайт "захопив" нове число перед кліком
-            time.sleep(0.5)
-            
-            # Пошук кнопки Add to Cart / Pre Order
-            button_selectors = ["button.tocart", "button.btn--cart", ".action.primary.tocart"]
-            cart_button = None
-            for selector in button_selectors:
-                try:
-                    btns = driver.find_elements(By.CSS_SELECTOR, selector)
-                    for btn in btns:
-                        if btn.is_displayed() and btn.is_enabled():
-                            cart_button = btn
-                            break
-                    if cart_button:
-                        break
-                except:
-                    continue
-            
-            if not cart_button:
-                return ('silence', None)
-                
-            # Видалення старих повідомлень із DOM перед кліком
-            driver.execute_script("""
-                document.querySelectorAll('.message-error, .mage-error, .message.error, .message-success, .message.success').forEach(el => el.remove());
-            """)
-                
-            # Клікаємо JS-ом для надійності
-            try:
-                cart_button.click()
-            except:
-                driver.execute_script("arguments[0].click();", cart_button)
+            session = self._get_http_cart_session()
+        except Exception as exc:
+            logger.warning(f"  └── Не вдалося ініціалізувати curl_cffi для залишків: {exc}")
+            return None
 
-            # Очікування відповіді (error або success)
-            response_selector = ".message-error, .mage-error, .message.error, .message-success"
-            try:
-                WebDriverWait(driver, 10).until(
-                    EC.presence_of_element_located((By.CSS_SELECTOR, response_selector))
-                )
-            except (TimeoutException, StaleElementReferenceException):
-                return ('silence', None)
+        update_action = None
+        item_qty_names: List[str] = []
+        cart_fk = ''
 
-            # Аналіз результату за допомогою BeautifulSoup
-            soup = BeautifulSoup(driver.page_source, 'html.parser')
-            
-            # 1. Пошук помилки (Error)
-            error_selector = ".message-error, .mage-error, .message.error"
-            error_elems = soup.select(error_selector)
-            if error_elems:
-                patterns = [
-                    r'only\s+(\d+)\s+left',
-                    r'most\s+you\s+can\s+purchase\s+is\s+(\d+)',
-                    r'максимальна\s+кількість\s+.*?\s+(\d+)',
-                    r'залишилося\s+лише\s+(\d+)'
-                ]
-                
-                # Перевіряємо ВСІ елементи помилок, а не тільки останній
-                combined_text = ' | '.join(el.get_text(strip=True) for el in error_elems)
-                for error_el in error_elems:
-                    text = error_el.get_text(strip=True)
-                    for pattern in patterns:
-                        match = re.search(pattern, text, re.IGNORECASE)
-                        if match:
-                            return ('error', int(match.group(1)))
-                text = combined_text
-                
-                # Специфічні фрази для нульового залишку (тільки явна відсутність)
-                zero_stock_patterns = [
-                    r'out of stock'
-                ]
-                if any(re.search(p, text, re.IGNORECASE) for p in zero_stock_patterns):
-                    # "The requested qty is not available"
-                    # означає "ви запитали більше ніж є", а НЕ "товар відсутній"
-                    if "requested qty" not in text.lower():
-                        return ('error', 0)
-                
-                # Помилка є, але кількість не розпізнана
-                # Перевіряємо на відомі фрази "недоступної кількості"
-                unavailable_patterns = [
-                    r'запитаної кількості немає в наявності',
-                    r'requested qty is not available',
-                    r'requested quantity is not available'
-                ]
-                if any(re.search(p, text, re.IGNORECASE) for p in unavailable_patterns):
-                    return ('silence', None)
-
-                # Також перевіряємо на "Обов’язкове поле"
-                if "обов’язкове поле" in text.lower() or "required field" in text.lower():
-                    return ('reselect', None)
-
-                logger.warning(f"  ⚠️ Нерозпізнана помилка (трактуємо як silence): '{text[:100]}'")
-                return ('silence', None) 
-
-            # 2. Пошук успіху (ТІЛЬКИ явне повідомлення про додавання до кошика)
-            success_selector = ".message-success"
-            success_elems = soup.select(success_selector)
-            if success_elems:
-                success_text = success_elems[-1].get_text(strip=True).lower()
-                # Перевіряємо, що це саме повідомлення про додавання (відсіює застарілі повідомлення)
-                add_keywords = ['added', 'додано', 'shopping cart', 'кошик']
-                if any(kw in success_text for kw in add_keywords):
-                    return ('success', None)
-                else:
-                    logger.debug(f"  🔍 Проігноровано нецільовий success: '{success_text[:80]}'")
-
-            return ('silence', None)
-            
-        except (TimeoutException, StaleElementReferenceException):
-            return ('silence', None)
-        except Exception as e:
-            msg = str(e).split('\n')[0]
-            logger.warning(f"Помилка при пробному запиті qty={qty}: {msg}")
-            return ('silence', None)
-
-    def _fetch_real_stock(self, url: str, driver, prev_stock: int = None) -> Optional[int]:
-        """
-        Адаптивне отримання реальної кількості на складі через Selenium.
-        Використовує метод дихотомії (бінарного пошуку) у зоні невідомості.
-        """
-        logger.info(f"Отримання реального залишку (Адаптивно): {url}")
-        
         try:
-            if driver.current_url != url:
-                driver.get(url)
-                
-            def select_options():
-                try:
-                    selects = driver.find_elements(By.CSS_SELECTOR, "select.super-attribute-select, select.required-entry, select[id^='select_']")
-                    for selector in selects:
-                        if selector.is_displayed():
-                            from selenium.webdriver.support.ui import Select
-                            s = Select(selector)
-                            if not s.first_selected_option or s.first_selected_option.get_attribute('value') == "":
-                                priority_keywords = ['busbar', 'шини', 'шин', 'так', 'yes']
-                                negative_patterns = [r'\bні\b', r'\bбез\b', r'\bno\b', r'\bnone\b', r'не потрібні']
-                                target_idx = None
-                                for i in range(1, len(s.options)):
-                                    opt_text = s.options[i].text.lower()
-                                    if any(kw in opt_text for kw in priority_keywords):
-                                        if not any(re.search(pat, opt_text) for pat in negative_patterns):
-                                            target_idx = i
-                                            break
-                                if target_idx is None:
-                                    for i in range(1, len(s.options)):
-                                        if s.options[i].get_attribute('value'):
-                                            target_idx = i
-                                            break
-                                if target_idx is not None:
-                                    s.select_by_index(target_idx)
-                                    time.sleep(0.5)
-                except Exception as e:
-                    logger.warning(f"Помилка при спробі вибрати опції на {url}: {str(e).splitlines()[0]}")
+            # 1. HTML сторінки товару (перевикористовуємо, якщо вже завантажено)
+            if not product_html:
+                r_prod = session.get(url, headers=headers, timeout=30)
+                if r_prod.status_code != 200:
+                    logger.warning(f"  └── Сторінка товару повернула HTTP {r_prod.status_code}")
+                    return None
+                product_html = r_prod.text
 
-            select_options()
-
-            # 2. Очікування поля qty
-            try:
-                WebDriverWait(driver, 10).until(
-                    EC.presence_of_element_located((By.NAME, "qty"))
-                )
-            except:
-                logger.warning(f"Поле 'qty' не знайдено на {url}")
+            soup = BeautifulSoup(product_html, 'html.parser')
+            form = soup.find('form', id='product_addtocart_form') or soup.find(
+                'form', action=lambda a: a and 'checkout/cart/add' in a
+            )
+            if not form:
+                logger.warning("  └── Форму додавання в кошик не знайдено")
                 return None
 
-            # 3. Адаптивний пошук (Midpoint Search)
+            action = urljoin(url, form.get('action', ''))
+            payload: Dict[str, str] = {}
+            for inp in form.find_all('input'):
+                name = inp.get('name')
+                if not name:
+                    continue
+                itype = (inp.get('type') or 'text').lower()
+                if itype in ('checkbox', 'radio') and not inp.has_attr('checked'):
+                    continue
+                payload[name] = inp.get('value', '')
+
+            payload.update(self._pick_required_form_options(form))
+            payload['qty'] = '1'
+
+            cookie_fk = session.cookies.get('form_key')
+            form_fk = payload.get('form_key')
+            if cookie_fk:
+                payload['form_key'] = cookie_fk
+            elif form_fk:
+                session.cookies.set('form_key', form_fk, domain='www.nkon.nl', path='/')
+
+            # 2. Додаємо 1 шт. у кошик
+            session.post(action, data=payload, headers=post_headers, timeout=30, allow_redirects=True)
+
+            # 3. Відкриваємо кошик
+            r_cart = session.get(self.CART_URL, headers={**headers, 'Referer': url}, timeout=30)
+            cart_soup = BeautifulSoup(r_cart.text, 'html.parser')
+            cart_form = cart_soup.find('form', id='form-validate') or cart_soup.find(
+                'form', action=lambda a: a and 'checkout/cart/updatePost' in a
+            )
+            if not cart_form:
+                logger.warning("  └── Товар не додався в кошик (updatePost форму не знайдено)")
+                return None
+
+            qty_inputs = cart_form.find_all('input', attrs={'name': re.compile(r'^cart\[\d+\]\[qty\]$')})
+            if not qty_inputs:
+                logger.warning("  └── Порожній кошик після додавання товару")
+                return None
+
+            update_action = urljoin(self.CART_URL, cart_form.get('action', '/ua/checkout/cart/updatePost/'))
+            cart_fk_input = cart_form.find('input', attrs={'name': 'form_key'})
+            cart_fk = (
+                session.cookies.get('form_key')
+                or (cart_fk_input.get('value') if cart_fk_input else None)
+                or payload.get('form_key', '')
+            )
+            item_qty_names = [qi.get('name') for qi in qty_inputs if qi.get('name')]
+
+            def _update_cart_qty(target_qty: int) -> Tuple[Optional[int], bool]:
+                upd = {
+                    'form_key': session.cookies.get('form_key') or cart_fk,
+                    'update_cart_action': 'update_qty',
+                }
+                for qname in item_qty_names:
+                    upd[qname] = str(target_qty)
+                resp = session.post(update_action, data=upd, headers=cart_headers, timeout=30, allow_redirects=True)
+                exact_val, errs = self._extract_cart_stock_from_html(resp.text)
+                joined = ' | '.join(errs).lower()
+                is_high = any(m in joined for m in self.CART_UNAVAILABLE_MARKERS)
+                return exact_val, is_high
+
+            # 4. Пробний запит на 30000 (для preorder одразу повертає точний залишок)
             INITIAL_PROBE = 30000
-            MAX_ITERATIONS = 12
-            
-            # prev_stock — це лише підказка для першої проби, НЕ підтверджений успіх
-            last_success = 0
-            if prev_stock and prev_stock > 0:
-                qty = prev_stock
-            else:
-                qty = INITIAL_PROBE
-            
-            last_silence = None
-            
-            for i in range(MAX_ITERATIONS):
-                if qty < 1: qty = 1
-                
-                logger.info(f"  [iter {i+1}/{MAX_ITERATIONS}] qty={qty}, "
-                             f"last_success={last_success}, last_silence={last_silence}")
-                
-                state, val = self._probe_qty(driver, qty)
-                
-                if state == 'error':
-                    # Якщо ми розпізнали конкретне число - це і є залишок 
-                    if last_success > 0 and val < last_success:
-                        logger.info(f"  📌 ERROR '{val}' точніше за попередній SUCCESS '{last_success}'")
-                    logger.info(f"  ✅ Знайдено реальний залишок (limit): {val}")
-                    return val
-                elif state == 'reselect':
-                    logger.warning(f"  🔄 Скидання опцій! Пробую вибрати ще раз...")
-                    select_options()
-                    # Не зараховуємо як ітерацію або пробуємо ту саму кількість ще раз
-                    state, val = self._probe_qty(driver, qty)
-                    if state == 'success':
-                        last_success = qty
-                        if last_silence is not None:
-                            qty = int((last_success + last_silence) / 2)
-                        else:
-                            qty = int(qty * 2)
-                    elif state == 'error':
-                        return val
-                    else:
-                        last_silence = qty
-                        qty = int((last_success + last_silence) / 2)
-                elif state == 'success':
-                    last_success = qty
-                    logger.info(f"  👍 {qty} доступно. Шукаємо БІЛЬШЕ...")
-                    if last_silence is not None:
-                        qty = int((last_success + last_silence) / 2)
-                    else:
-                        qty = int(qty * 2)
-                else:  # silence
-                    last_silence = qty
-                    logger.info(f"  👎 {qty} забагато. Шукаємо МЕНШЕ...")
-                    qty = int((last_success + last_silence) / 2)
-                
-                # Перевірка збіжності
-                if last_silence is not None and (last_silence - last_success) < 10:
-                    logger.info(f"  📊 Збіжність: [{last_success}, {last_silence}]")
-                    break
-                
-                # Оптимізація: якщо вже маємо більше 30к і це 5-та ітерація без ERROR
-                if i >= 4 and last_success >= 30000 and state == 'success':
-                    logger.info(f"  🚀 Достатньо великий залишок (>30к), завершуємо ітерації")
-                    break
+            exact, too_high = _update_cart_qty(INITIAL_PROBE)
+            if exact is not None:
+                logger.info(f"  ✅ Знайдено точний залишок (кошик): {exact}")
+                return exact
+            if not too_high:
+                logger.info(f"  ✅ Залишок >= {INITIAL_PROBE} шт.")
+                return INITIAL_PROBE
 
-                # Після SUCCESS — очистити кошик, щоб наступна проба була з чистого аркуша
-                if state == 'success':
-                    try:
-                        logger.info(f"  🛒 Очищення кошика після успіху (видаляємо {last_success} шт.)...")
-                        driver.get("https://www.nkon.nl/ua/checkout/cart/")
-                        time.sleep(1)
-                        # Видаляємо всі товари з кошика
-                        delete_btns = driver.find_elements(By.CSS_SELECTOR, ".action.action-delete")
-                        for btn in delete_btns:
-                            try:
-                                btn.click()
-                                time.sleep(0.5)
-                            except:
-                                pass
-                        # Повертаємося на сторінку товару
-                        driver.get(url)
-                        time.sleep(1)
-                        select_options()
-                    except Exception as e:
-                        logger.warning(f"  Не вдалося очистити кошик: {str(e).splitlines()[0]}")
-                        try:
-                            driver.get(url)
-                            time.sleep(1)
-                        except:
-                            pass
+            # 5. HTTP бінарний пошук прямо в кошику (для in_stock без числа в помилці)
+            low, high = 0, INITIAL_PROBE
+            iters = 0
+            MAX_ITERS = 15
 
-            if last_success > 0:
-                logger.info(f"  📊 Наближений залишок (без ERROR): {last_success}")
-                return last_success
-                
+            # Вузьке вікно навколо prev_stock (якщо є) для зменшення кількості запитів
+            if prev_stock and 0 < prev_stock < INITIAL_PROBE:
+                time.sleep(random.uniform(0.3, 0.5))
+                iters += 1
+                ex, is_hi = _update_cart_qty(prev_stock)
+                if ex is not None:
+                    logger.info(f"  ✅ Знайдено точний залишок (кошик): {ex}")
+                    return ex
+                if is_hi:
+                    high = prev_stock
+                    probe2 = max(1, prev_stock - max(50, int(prev_stock * 0.15)))
+                else:
+                    low = prev_stock
+                    probe2 = min(INITIAL_PROBE - 1, prev_stock + max(50, int(prev_stock * 0.15)))
+
+                if probe2 != prev_stock and low < probe2 < high:
+                    time.sleep(random.uniform(0.3, 0.5))
+                    iters += 1
+                    ex2, is_hi2 = _update_cart_qty(probe2)
+                    if ex2 is not None:
+                        logger.info(f"  ✅ Знайдено точний залишок (кошик): {ex2}")
+                        return ex2
+                    if is_hi2:
+                        high = probe2
+                    else:
+                        low = probe2
+
+            while iters < MAX_ITERS and (high - low) > 5:
+                mid = (low + high) // 2
+                if mid < 1 or mid == low or mid == high:
+                    break
+                time.sleep(random.uniform(0.25, 0.5))
+                iters += 1
+                ex, is_hi = _update_cart_qty(mid)
+                if ex is not None:
+                    logger.info(f"  ✅ Знайдено точний залишок (кошик, крок {iters}): {ex}")
+                    return ex
+                if is_hi:
+                    high = mid
+                else:
+                    low = mid
+
+            if low > 0:
+                logger.info(f"  📊 Знайдено залишок (кошик, {iters} кроків): {low} (діапазон [{low}, {high}])")
+                return low
             return None
-            
+
         except Exception as e:
-            logger.error(f"Помилка при адаптивному отриманні залишку для {url}: {e}")
+            logger.error(f"Помилка при HTTP-отриманні залишку для {url}: {str(e).splitlines()[0]}")
             return None
+        finally:
+            # 6. Завжди очищаємо кошик (qty=0)
+            if update_action and item_qty_names:
+                try:
+                    clear_payload = {
+                        'form_key': session.cookies.get('form_key') or cart_fk,
+                        'update_cart_action': 'update_qty',
+                    }
+                    for qname in item_qty_names:
+                        clear_payload[qname] = '0'
+                    session.post(update_action, data=clear_payload, headers=cart_headers, timeout=20, allow_redirects=True)
+                except Exception as clr_err:
+                    logger.debug(f"  Не вдалося очистити кошик: {str(clr_err).splitlines()[0]}")
     
 
     
@@ -787,17 +792,27 @@ class NkonMonitor:
                 return 'in_stock'
         return None
 
+    def _admin_chat_ids(self) -> Set[str]:
+        """Лише ADMIN_CHAT_ID: технічні попередження не повинні потрапляти в канали підписників."""
+        admin = os.getenv('ADMIN_CHAT_ID') or settings.ADMIN_CHAT_ID
+        return {str(admin)} if admin else set()
+
     def _abort_run(self, reason: str, dry_run: bool = False) -> None:
         """Стан НЕ зберігаємо, підписникам нічого не шлемо, адміну одне повідомлення на 3 год."""
         logger.error(f"🛑 Запуск перервано: {reason}")
-        admin = os.getenv('ADMIN_CHAT_ID') or settings.ADMIN_CHAT_ID
+        self._notify_admin(reason, dry_run=dry_run)
+
+    def _notify_admin(self, reason: str, dry_run: bool = False) -> None:
+        admins = self._admin_chat_ids()
+        if not admins:
+            logger.warning("ADMIN_CHAT_ID не задано: попередження про збій нікому не піде, лише в лог")
         flag = 'last_alert.txt'
-        if not dry_run and admin:
+        if not dry_run and admins:
             if not (os.path.exists(flag) and time.time() - os.path.getmtime(flag) < 3 * 3600):
                 try:
                     sent = self.telegram.send_telegram_message(
                         f"⚠️ NKON-інформер: {reason}",
-                        chat_ids={str(admin)},
+                        chat_ids=admins,
                         parse_mode=None,
                     )
                     if sent:
@@ -822,7 +837,9 @@ class NkonMonitor:
             return False
 
         counter_file = 'empty_runs.txt'
-        if not products and len(self.previous_state) >= 3:
+        prev_n_items = len(self.previous_state)
+        sudden_drop = prev_n_items >= 5 and len(products) < prev_n_items * 0.3
+        if (not products and prev_n_items >= 3) or sudden_drop:
             try:
                 prev_n = int(open(counter_file, 'r', encoding='utf-8').read().strip() or 0) if os.path.exists(counter_file) else 0
             except Exception:
@@ -833,7 +850,7 @@ class NkonMonitor:
                     f.write(str(n))
             if n < 3:
                 self._abort_run(
-                    f"{raw} карток, але 0 у наявності, спроба {n}/3",
+                    f"{raw} карток, у наявності {len(products)} (було {prev_n_items}), спроба {n}/3",
                     dry_run=dry_run,
                 )
                 return False
@@ -978,7 +995,7 @@ class NkonMonitor:
         }
     
 
-    def run(self, dry_run: bool = False, force_notify: bool = False, no_db: bool = False, no_fetch: bool = False, no_graphs: bool = False):
+    def run(self, dry_run: bool = False, force_notify: bool = False, no_db: bool = False, no_fetch: bool = False, no_graphs: bool = False, force_stock: bool = False):
         """
         Основний цикл моніторингу
         
@@ -1005,8 +1022,11 @@ class NkonMonitor:
             # Глибокий збір (дати/залишки) запускається, якщо хоча б один отримувач його потребує
             effective_fetch_dates = any([r.get('fetch_delivery_dates', settings.FETCH_DELIVERY_DATES) for r in settings.RECIPIENTS])
             effective_fetch_stock = any([r.get('fetch_real_stock', settings.FETCH_REAL_STOCK) for r in settings.RECIPIENTS])
+        if force_stock:
+            effective_fetch_stock = True
 
         self._driver = None
+        self._driver_error = None
         self.fetcher = build_fetcher(self._get_driver, wait_class='product-item')
         products = []
         try:
@@ -1058,9 +1078,16 @@ class NkonMonitor:
                     if target_items:
                         logger.info(f"Збір деталей для {len(target_items)} товарів (Dates={effective_fetch_dates}, Stock={effective_fetch_stock})...")
                         for p in target_items:
-                            # 1. Дата доставки (HTTP-first)
+                            product_html = None
+                            try:
+                                page = self.fetcher.get(p['link'], wait_class='ampreorder-observed')
+                                product_html = page.html
+                            except Exception as fetch_err:
+                                logger.warning(f"Не вдалося завантажити сторінку товару {p['link']}: {str(fetch_err).splitlines()[0]}")
+
+                            # 1. Дата доставки (з уже завантаженого HTML)
                             if effective_fetch_dates:
-                                date = self._fetch_delivery_date_details(p['link'], driver=self._driver)
+                                date = self._fetch_delivery_date_details(p['link'], driver=self._driver, html=product_html)
                                 if date:
                                     p['delivery_date'] = date
                                     if p['stock_status'] == 'in_stock':
@@ -1072,14 +1099,13 @@ class NkonMonitor:
                                     if old_p and old_p.get('stock_status') == 'preorder' and old_p.get('delivery_date'):
                                         p['delivery_date'] = old_p['delivery_date']
                             
-                            # 2. Реальний залишок — ліниво запускаємо Chrome лише тут.
+                            # 2. Реальний залишок (чистий HTTP через кошик, без Chrome)
                             if effective_fetch_stock and p['stock_status'] in ('preorder', 'in_stock'):
                                 key = f"{p['link']}_{p.get('capacity', '0')}"
                                 old_p = self.previous_state.get(key)
                                 prev_stock = old_p.get('real_stock') if old_p else None
                                 
-                                stock_driver = self._get_driver()
-                                stock = self._fetch_real_stock(p['link'], driver=stock_driver, prev_stock=prev_stock)
+                                stock = self._fetch_real_stock(p['link'], prev_stock=prev_stock, product_html=product_html)
                                 if stock is not None:
                                     p['real_stock'] = stock
                                     if stock == 0:
@@ -1294,12 +1320,12 @@ class NkonMonitor:
             
             logger.error(f"Критична помилка: {e}", exc_info=True)
             
-            # Спроба відправити помилку в Telegram (тільки адмінам з типом 'full')
+            # Спроба відправити помилку в Telegram (спочатку ADMIN_CHAT_ID, інакше адмінам з типом 'full')
             if not dry_run:
                 try:
-                    admin_chats = {str(r['chat_id']) for r in settings.RECIPIENTS if r.get('type') == 'full'}
+                    admin_chats = self._admin_chat_ids() or {str(r['chat_id']) for r in settings.RECIPIENTS if r.get('type') == 'full'}
                     if admin_chats:
-                        self.telegram.send_telegram_message(error_msg, chat_ids=admin_chats)
+                        self.telegram.send_telegram_message(error_msg, chat_ids=admin_chats, parse_mode=None)
                 except Exception as send_err:
                     logger.error(f"Не вдалося відправити помилку в Telegram: {send_err}")
             
@@ -1330,11 +1356,13 @@ def main():
                         help='Запуск без фактичного парсингу веб-сторінки (використовується останній стан зі state.json)')
     parser.add_argument('--no-graphs', action='store_true',
                         help='Не генерувати графіки історії')
+    parser.add_argument('--force-stock', action='store_true',
+                        help='Примусово перевіряти реальні залишки через HTTP кошик (ігнорує FETCH_REAL_STOCK=false)')
     
     args = parser.parse_args()
     
     monitor = NkonMonitor()
-    monitor.run(dry_run=args.dry_run, force_notify=args.force_notify, no_db=args.no_db, no_fetch=args.no_fetch, no_graphs=args.no_graphs)
+    monitor.run(dry_run=args.dry_run, force_notify=args.force_notify, no_db=args.no_db, no_fetch=args.no_fetch, no_graphs=args.no_graphs, force_stock=args.force_stock)
 
 
 if __name__ == '__main__':
