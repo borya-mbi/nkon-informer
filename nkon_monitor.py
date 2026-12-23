@@ -513,15 +513,34 @@ class NkonMonitor:
             sess.proxies = {'http': proxy, 'https': proxy}
         return sess
 
-    def _fetch_real_stock(self, url: str, prev_stock: Optional[int] = None, product_html: Optional[str] = None) -> Optional[int]:
+    @staticmethod
+    def _human_cart_pause(kind: str = "step") -> None:
+        """Імітація людської паузи перед запитом оновлення кошика."""
+        dmin = max(0.0, float(getattr(settings, 'CART_PROBE_DELAY_MIN', 1.5)))
+        dmax = max(dmin, float(getattr(settings, 'CART_PROBE_DELAY_MAX', 3.2)))
+        if dmax <= 0:
+            return
+        if kind == "initial":
+            lo = min(dmin, 1.2)
+            hi = min(dmax, 2.5)
+            time.sleep(random.uniform(lo, max(lo, hi)))
+            return
+        if random.random() < 0.15:
+            time.sleep(random.uniform(dmax + 0.3, dmax + 2.3))
+        else:
+            time.sleep(random.uniform(dmin, dmax))
+
+    def _fetch_real_stock(self, url: str, prev_stock: Optional[int] = None,
+                          product_html: Optional[str] = None,
+                          stock_status: Optional[str] = None) -> Optional[int]:
         """
         Отримання реального залишку по HTTP через кошик NKON (curl_cffi, без Chrome):
         1) Додає 1 шт. у кошик.
-        2) Оновлює кількість у кошику на 30000 через updatePost.
-           - Якщо Magento повертає 'only N left' (типово для preorder) — маємо точний залишок за 1 запит.
-           - Якщо повертає 'Запитана кількість недоступна' без числа (типово для in_stock) —
-             виконує швидкий HTTP бінарний пошук прямо в кошику (з підказкою prev_stock).
-        3) Очищає кошик (qty=0) у finally.
+        2) Для in_stock із відомим prev_stock спершу перевіряє prev_stock і prev_stock+1
+           (незмінний залишок підтверджується точно за 2 запити), а при зміні розширює вікно.
+           Для preorder / холодного старту пробує випадкове велике число (25000..35000).
+        3) При потребі дотискає діапазон точним HTTP бінарним пошуком ((high - low) > 1).
+        4) Очищає кошик (qty=0) у finally.
         """
         logger.info(f"Отримання реального залишку (HTTP кошик): {url}")
         headers = {'Accept-Language': 'uk-UA,uk;q=0.9,en;q=0.8'}
@@ -614,6 +633,9 @@ class NkonMonitor:
                 for qname in item_qty_names:
                     upd[qname] = str(target_qty)
                 resp = session.post(update_action, data=upd, headers=cart_headers, timeout=30, allow_redirects=True)
+                if resp.status_code in (429, 503):
+                    time.sleep(random.uniform(5.0, 10.0))
+                    raise _CartUnknown(f"HTTP {resp.status_code} під час оновлення кошика (qty={target_qty})")
                 resp_soup = BeautifulSoup(resp.text or '', 'html.parser')
                 rows_now, total_rows = self._our_cart_rows(resp_soup, url)
                 if not rows_now:
@@ -647,53 +669,131 @@ class NkonMonitor:
 
                 return None, False
 
-            # 4. Пробний запит на 30000 (для preorder одразу повертає точний залишок)
-            INITIAL_PROBE = 30000
-            exact, too_high = _update_cart_qty(INITIAL_PROBE)
-            if exact is not None:
-                logger.info(f"  ✅ Знайдено точний залишок (кошик): {exact}")
-                return exact
-            if not too_high:
-                logger.info(f"  ✅ Залишок >= {INITIAL_PROBE} шт.")
-                return INITIAL_PROBE
-
-            # 5. HTTP бінарний пошук прямо в кошику (для in_stock без числа в помилці)
-            low, high = 0, INITIAL_PROBE
+            # 4. Стратегія пошуку залишку з людським темпом та випадковою верхньою пробою
+            upper_probe = random.randint(25000, 35000)
+            low, high = 0, upper_probe
             iters = 0
-            MAX_ITERS = 15
+            MAX_ITERS = 18
+            bracketed_high = False
 
-            # Вузьке вікно навколо prev_stock (якщо є) для зменшення кількості запитів
-            if prev_stock and 0 < prev_stock < INITIAL_PROBE:
-                time.sleep(random.uniform(0.3, 0.5))
+            self._human_cart_pause("initial")
+
+            if stock_status == 'in_stock' and prev_stock and 0 < prev_stock < upper_probe:
+                # Case A: in_stock із відомим попереднім залишком — перевіряємо від prev_stock
                 iters += 1
                 ex, is_hi = _update_cart_qty(prev_stock)
                 if ex is not None:
                     logger.info(f"  ✅ Знайдено точний залишок (кошик): {ex}")
                     return ex
-                if is_hi:
-                    high = prev_stock
-                    probe2 = max(1, prev_stock - max(50, int(prev_stock * 0.15)))
-                else:
+
+                if not is_hi:
                     low = prev_stock
-                    probe2 = min(INITIAL_PROBE - 1, prev_stock + max(50, int(prev_stock * 0.15)))
-
-                if probe2 != prev_stock and low < probe2 < high:
-                    time.sleep(random.uniform(0.3, 0.5))
+                    self._human_cart_pause("step")
                     iters += 1
-                    ex2, is_hi2 = _update_cart_qty(probe2)
-                    if ex2 is not None:
-                        logger.info(f"  ✅ Знайдено точний залишок (кошик): {ex2}")
-                        return ex2
-                    if is_hi2:
-                        high = probe2
-                    else:
-                        low = probe2
+                    ex_next, is_hi_next = _update_cart_qty(prev_stock + 1)
+                    if ex_next is not None:
+                        logger.info(f"  ✅ Знайдено точний залишок (кошик): {ex_next}")
+                        return ex_next
+                    if is_hi_next:
+                        logger.info(f"  ✅ Залишок не змінився (кошик, 2 кроки): {prev_stock}")
+                        return prev_stock
 
-            while iters < MAX_ITERS and (high - low) > 5:
+                    # Поповнення складу: крокуємо вгору
+                    low = prev_stock + 1
+                    step = max(50, int(prev_stock * 0.15))
+                    while iters < MAX_ITERS and low < upper_probe:
+                        cand = min(upper_probe, low + step)
+                        if cand <= low:
+                            break
+                        self._human_cart_pause("step")
+                        iters += 1
+                        ex_up, is_hi_up = _update_cart_qty(cand)
+                        if ex_up is not None:
+                            logger.info(f"  ✅ Знайдено точний залишок (кошик, крок {iters}): {ex_up}")
+                            return ex_up
+                        if is_hi_up:
+                            high = cand
+                            bracketed_high = True
+                            break
+                        low = cand
+                        if cand >= upper_probe:
+                            logger.info(f"  ✅ Залишок >= {upper_probe} шт.")
+                            return upper_probe
+                        step = max(step * 2, int(cand * 0.15))
+                else:
+                    # Продажі: крокуємо вниз людськими відступами
+                    high = prev_stock
+                    bracketed_high = True
+                    offsets = (20, 80, 250)
+                    off_idx = 0
+                    while iters < MAX_ITERS and high > 1:
+                        if off_idx < len(offsets):
+                            step = offsets[off_idx]
+                            off_idx += 1
+                        else:
+                            step = max(250, int(prev_stock * 0.15))
+                        cand = max(1, high - step)
+                        if cand >= high:
+                            break
+                        self._human_cart_pause("step")
+                        iters += 1
+                        ex_dn, is_hi_dn = _update_cart_qty(cand)
+                        if ex_dn is not None:
+                            logger.info(f"  ✅ Знайдено точний залишок (кошик, крок {iters}): {ex_dn}")
+                            return ex_dn
+                        if not is_hi_dn:
+                            low = cand
+                            break
+                        high = cand
+                        if cand <= 1:
+                            logger.info(f"  ✅ Знайдено точний залишок (кошик, крок {iters}): 0")
+                            return 0
+            else:
+                # Case B: preorder або холодний старт без prev_stock
+                iters += 1
+                exact, too_high = _update_cart_qty(upper_probe)
+                if exact is not None:
+                    logger.info(f"  ✅ Знайдено точний залишок (кошик): {exact}")
+                    return exact
+                if not too_high:
+                    logger.info(f"  ✅ Залишок >= {upper_probe} шт.")
+                    return upper_probe
+                high = upper_probe
+                bracketed_high = True
+
+                # Вузьке вікно навколо prev_stock (якщо є) для зменшення кількості запитів
+                if prev_stock and 0 < prev_stock < upper_probe:
+                    self._human_cart_pause("step")
+                    iters += 1
+                    ex, is_hi = _update_cart_qty(prev_stock)
+                    if ex is not None:
+                        logger.info(f"  ✅ Знайдено точний залишок (кошик): {ex}")
+                        return ex
+                    if is_hi:
+                        high = prev_stock
+                        probe2 = max(1, prev_stock - max(50, int(prev_stock * 0.15)))
+                    else:
+                        low = prev_stock
+                        probe2 = min(upper_probe - 1, prev_stock + max(50, int(prev_stock * 0.15)))
+
+                    if probe2 != prev_stock and low < probe2 < high:
+                        self._human_cart_pause("step")
+                        iters += 1
+                        ex2, is_hi2 = _update_cart_qty(probe2)
+                        if ex2 is not None:
+                            logger.info(f"  ✅ Знайдено точний залишок (кошик): {ex2}")
+                            return ex2
+                        if is_hi2:
+                            high = probe2
+                        else:
+                            low = probe2
+
+            # 5. Точний HTTP бінарний пошук ((high - low) > 1 => похибка 0 шт.)
+            while bracketed_high and iters < MAX_ITERS and (high - low) > 1:
                 mid = (low + high) // 2
                 if mid < 1 or mid == low or mid == high:
                     break
-                time.sleep(random.uniform(0.25, 0.5))
+                self._human_cart_pause("step")
                 iters += 1
                 ex, is_hi = _update_cart_qty(mid)
                 if ex is not None:
@@ -705,7 +805,10 @@ class NkonMonitor:
                     low = mid
 
             if low > 0:
-                logger.info(f"  📊 Знайдено залишок (кошик, {iters} кроків): {low} (діапазон [{low}, {high}])")
+                if bracketed_high and (high - low) == 1:
+                    logger.info(f"  ✅ Знайдено точний залишок (кошик, {iters} кроків): {low}")
+                else:
+                    logger.info(f"  📊 Знайдено залишок (кошик, {iters} кроків): {low} (діапазон [{low}, {high}])")
                 return low
             return None
 
@@ -1175,7 +1278,12 @@ class NkonMonitor:
                                 old_p = self.previous_state.get(key)
                                 prev_stock = old_p.get('real_stock') if old_p else None
                                 
-                                stock = self._fetch_real_stock(p['link'], prev_stock=prev_stock, product_html=product_html)
+                                stock = self._fetch_real_stock(
+                                    p['link'],
+                                    prev_stock=prev_stock,
+                                    product_html=product_html,
+                                    stock_status=p['stock_status'],
+                                )
                                 if stock is not None:
                                     p['real_stock'] = stock
                                     if stock == 0:
@@ -1450,6 +1558,7 @@ class NkonMonitor:
                 thread_id=thread_id,
                 dry_run=dry_run,
                 disable_notification=silent,
+                parse_mode="HTML",
                 ignore_quiet_hours=force_notify,
             )
             if not dry_run and i < len(settings.RECIPIENTS) - 1:

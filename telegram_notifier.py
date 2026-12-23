@@ -4,6 +4,7 @@
 Telegram Notification Manager for NKON Monitor
 """
 
+import html
 import logging
 import time
 import hashlib
@@ -225,18 +226,24 @@ class TelegramNotifier:
 
     def format_announcement_message(self, text: str, header_link: str = None, footer_links: list = None,
                                     title: str = "Оновлення") -> str:
-        """Форматування ручного оголошення для Telegram."""
+        """Форматування ручного оголошення для Telegram (безпечний HTML з екрануванням тексту)."""
         if header_link:
-            msg = f"[🔋 NKON LiFePO4 Monitor]({header_link})\n\n"
+            escaped_header_url = html.escape(header_link, quote=True)
+            msg = f'<a href="{escaped_header_url}">🔋 NKON LiFePO4 Monitor</a>\n\n'
         else:
-            msg = f"🔋 *NKON LiFePO4 Monitor*\n\n"
+            msg = "🔋 <b>NKON LiFePO4 Monitor</b>\n\n"
 
-        msg += f"📢 *{title}:*\n{text.strip()}\n\n🆕 {datetime.now().strftime('%d.%m.%Y %H:%M:%S')}"
+        escaped_title = html.escape(title)
+        escaped_text = html.escape(text.strip())
+        msg += f"📢 <b>{escaped_title}:</b>\n{escaped_text}\n\n🆕 {datetime.now().strftime('%d.%m.%Y %H:%M:%S')}"
 
         if footer_links:
-            links_list = [f"[{link.get('name', 'Чат')}]({link['url']})" for link in footer_links if link.get('url')]
+            links_list = [
+                f'<a href="{html.escape(link["url"], quote=True)}">{html.escape(link.get("name", "Чат"))}</a>'
+                for link in footer_links if link.get('url')
+            ]
             if links_list:
-                msg += f"\n\n💬 Обговорення: " + " | ".join(links_list)
+                msg += "\n\n💬 Обговорення: " + " | ".join(links_list)
         return msg
 
     def send_telegram_message(self, text: str, chat_ids: Set[str] = None, thread_id: int = None, 
@@ -284,7 +291,20 @@ class TelegramNotifier:
                     sent_messages[chat_id] = msg_id
                     logger.info(f"✅ Повідомлення відправлено до чату {masked_chat}")
                 else:
-                    logger.error(f"❌ Помилка Telegram для {masked_chat}: {result.get('description')}")
+                    desc = result.get('description') or ''
+                    if parse_mode and "can't parse entities" in desc.lower():
+                        logger.warning(f"⚠️ Помилка парсингу розмітки для {masked_chat} ({desc}) — повтор без parse_mode")
+                        plain_payload = dict(payload)
+                        plain_payload.pop("parse_mode", None)
+                        retry_resp = self.session.post(url, json=plain_payload, timeout=15)
+                        retry_res = retry_resp.json()
+                        if retry_res.get("ok"):
+                            sent_messages[chat_id] = retry_res["result"]["message_id"]
+                            logger.info(f"✅ Повідомлення відправлено (plain text) до чату {masked_chat}")
+                        else:
+                            logger.error(f"❌ Помилка Telegram (plain text retry) для {masked_chat}: {retry_res.get('description')}")
+                    else:
+                        logger.error(f"❌ Помилка Telegram для {masked_chat}: {desc}")
             except Exception as e:
                 logger.error(f"❌ Помилка при відправці до чату {masked_chat}: {e}")
         
