@@ -19,7 +19,7 @@ import copy
 from logging.handlers import RotatingFileHandler
 from typing import List, Dict, Optional, Set, Tuple
 from datetime import datetime
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
 
 import settings
@@ -439,6 +439,42 @@ class NkonMonitor:
         return None, messages
 
     @staticmethod
+    def _our_cart_rows(cart_soup, product_url: str) -> Tuple[List[Tuple[str, object]], int]:
+        """Повертає ([(ім'я поля qty, блок рядка)], всього_рядків) лише для нашого товару в кошику.
+
+        Шукаємо рядок за URL-шляхом товару. Якщо в кошику один рядок — беремо його.
+        Якщо рядків кілька і жоден не збігся — повертаємо порожній список: краще не знати залишок,
+        ніж приписати товару число з чужого рядка.
+        """
+        target_path = urlparse(product_url).path.rstrip('/')
+        rows: List[Tuple[str, object]] = []
+        all_rows: List[Tuple[str, object]] = []
+        for qi in cart_soup.find_all('input', attrs={'name': re.compile(r'^cart\[\d+\]\[qty\]$')}):
+            block = qi.find_parent('tbody') or qi.find_parent('tr') or qi.parent
+            all_rows.append((qi.get('name'), block))
+            hrefs = [a.get('href') or '' for a in block.find_all('a')] if block else []
+            if any(urlparse(h).path.rstrip('/') == target_path for h in hrefs):
+                rows.append((qi.get('name'), block))
+        if rows:
+            return rows, len(all_rows)
+        if len(all_rows) == 1:
+            return all_rows, 1
+        return [], len(all_rows)
+
+    @staticmethod
+    def _qty_matches(raw_val: Optional[str], target_qty: int) -> bool:
+        """Перевіряє, чи значення qty в HTML відповідає target_qty (враховуючи '30000.0000')."""
+        if raw_val is None:
+            return False
+        s = raw_val.strip()
+        if s == str(target_qty):
+            return True
+        try:
+            return float(s) == float(target_qty)
+        except ValueError:
+            return False
+
+    @staticmethod
     def _pick_required_form_options(form) -> Dict[str, str]:
         """Підбирає значення для обов'язкових <select> у формі додавання в кошик."""
         extra: Dict[str, str] = {}
@@ -553,9 +589,9 @@ class NkonMonitor:
                 logger.warning("  └── Товар не додався в кошик (updatePost форму не знайдено)")
                 return None
 
-            qty_inputs = cart_form.find_all('input', attrs={'name': re.compile(r'^cart\[\d+\]\[qty\]$')})
-            if not qty_inputs:
-                logger.warning("  └── Порожній кошик після додавання товару")
+            our_rows, _ = self._our_cart_rows(cart_form, url)
+            if not our_rows:
+                logger.warning("  └── Товару немає в кошику або його рядок не вдалося розпізнати")
                 return None
 
             update_action = urljoin(self.CART_URL, cart_form.get('action', '/ua/checkout/cart/updatePost/'))
@@ -565,7 +601,10 @@ class NkonMonitor:
                 or (cart_fk_input.get('value') if cart_fk_input else None)
                 or payload.get('form_key', '')
             )
-            item_qty_names = [qi.get('name') for qi in qty_inputs if qi.get('name')]
+            item_qty_names = [name for name, _ in our_rows if name]
+
+            class _CartUnknown(Exception):
+                pass
 
             def _update_cart_qty(target_qty: int) -> Tuple[Optional[int], bool]:
                 upd = {
@@ -575,10 +614,38 @@ class NkonMonitor:
                 for qname in item_qty_names:
                     upd[qname] = str(target_qty)
                 resp = session.post(update_action, data=upd, headers=cart_headers, timeout=30, allow_redirects=True)
-                exact_val, errs = self._extract_cart_stock_from_html(resp.text)
+                resp_soup = BeautifulSoup(resp.text or '', 'html.parser')
+                rows_now, total_rows = self._our_cart_rows(resp_soup, url)
+                if not rows_now:
+                    raise _CartUnknown(f"кошик не містить рядка товару після qty={target_qty}")
+
+                # Спочатку читаємо повідомлення лише в межах рядка нашого товару
+                row_html = ''.join(str(blk) for _, blk in rows_now if blk is not None)
+                exact_val, errs = self._extract_cart_stock_from_html(row_html)
+
+                # Fallback на помилки рівня сторінки безпечний лише коли наш товар — єдиний у кошику
+                if exact_val is None and not errs and total_rows == 1:
+                    exact_val, errs = self._extract_cart_stock_from_html(resp.text)
+
                 joined = ' | '.join(errs).lower()
                 is_high = any(m in joined for m in self.CART_UNAVAILABLE_MARKERS)
-                return exact_val, is_high
+
+                # Якщо Magento повернув помилку про залишок/недоступність, повертаємо її одразу
+                # (навіть якщо Magento сам відкотив value поля qty).
+                if exact_val is not None or is_high:
+                    return exact_val, is_high
+
+                # Немає помилки — підтверджуємо, що Magento справді прийняв target_qty,
+                # інакше відсутність помилки НЕ означає «стільки є на складі».
+                for name, blk in rows_now:
+                    if blk is None:
+                        continue
+                    inp = blk.find('input', attrs={'name': name})
+                    val = inp.get('value') if inp else None
+                    if not self._qty_matches(val, target_qty):
+                        raise _CartUnknown(f"кошик не підтвердив qty={target_qty} (value={val!r})")
+
+                return None, False
 
             # 4. Пробний запит на 30000 (для preorder одразу повертає точний залишок)
             INITIAL_PROBE = 30000
@@ -643,6 +710,9 @@ class NkonMonitor:
             return None
 
         except Exception as e:
+            if type(e).__name__ == '_CartUnknown':
+                logger.warning(f"  └── Залишок невідомий: {e}")
+                return None
             logger.error(f"Помилка при HTTP-отриманні залишку для {url}: {str(e).splitlines()[0]}")
             return None
         finally:
