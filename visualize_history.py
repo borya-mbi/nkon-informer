@@ -5,6 +5,7 @@ import os
 import hashlib
 import time
 from datetime import datetime, timedelta
+from typing import Dict, Optional
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
@@ -197,7 +198,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <div class="container">
         <div class="header">
             <h1><a href="{product_url}" target="_blank" class="product-link">{product_name}</a></h1>
-            <p style="color:#94a3b8; font-size:0.9rem;">Оновлено: {last_updated}</p>
+            <p style="color:#94a3b8; font-size:0.9rem;">Останні зміни: {last_updated}</p>
         </div>
         
         <div class="stats-grid">
@@ -573,7 +574,62 @@ class HistoryVisualizer:
         self.stock_start_date = settings.STOCK_GRAPH_START_DATE if stock_start_date is None else stock_start_date
         self.stock_window_days = settings.STOCK_GRAPH_WINDOW_DAYS if stock_window_days is None else int(stock_window_days)
         self.output_dir = "html_output"
+        self._pending_uploads = {}
         os.makedirs(self.output_dir, exist_ok=True)
+
+    @staticmethod
+    def _ensure_upload_table(conn: sqlite3.Connection) -> None:
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS graph_uploads (
+                product_id INTEGER PRIMARY KEY,
+                graph_id TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                uploaded_at DATETIME NOT NULL,
+                FOREIGN KEY (product_id) REFERENCES products (id)
+            )
+        ''')
+        conn.commit()
+
+    @staticmethod
+    def _load_uploaded_hashes(conn: sqlite3.Connection) -> Dict[int, str]:
+        cursor = conn.cursor()
+        cursor.execute("SELECT product_id, content_hash FROM graph_uploads")
+        return {row[0]: row[1] for row in cursor.fetchall()}
+
+    @staticmethod
+    def _mark_uploaded(conn: sqlite3.Connection, product_id: int, graph_id: str, content_hash: str) -> None:
+        uploaded_at = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        conn.execute(
+            '''
+            INSERT OR REPLACE INTO graph_uploads (product_id, graph_id, content_hash, uploaded_at)
+            VALUES (?, ?, ?, ?)
+            ''',
+            (product_id, graph_id, content_hash, uploaded_at),
+        )
+        conn.commit()
+
+    def _template_fingerprint(self) -> str:
+        payload = {
+            "template": HTML_TEMPLATE,
+            "sc_project": settings.STATCOUNTER_PROJECT or "",
+            "sc_security": settings.STATCOUNTER_SECURITY or "",
+            "stock_start_date": (self.stock_start_date or "").strip(),
+            "stock_window_days": self.stock_window_days,
+        }
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+
+    @staticmethod
+    def _format_display_ts(raw_ts: Optional[str], fallback_dt: datetime) -> str:
+        if raw_ts:
+            cleaned = str(raw_ts).strip().split(".")[0]
+            for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+                try:
+                    return datetime.strptime(cleaned, fmt).strftime("%d.%m.%Y %H:%M:%S")
+                except ValueError:
+                    continue
+        return fallback_dt.strftime("%d.%m.%Y %H:%M:%S")
 
     def _resolve_stock_cutoff(self, now: datetime):
         """Повертає (floor_dt, effective_start_dt) для фільтрації графіка залишків."""
@@ -593,7 +649,7 @@ class HistoryVisualizer:
                 floor_dt = parsed
 
         rolling_dt = (
-            now - timedelta(days=self.stock_window_days)
+            (now - timedelta(days=self.stock_window_days)).replace(hour=0, minute=0, second=0, microsecond=0)
             if self.stock_window_days and self.stock_window_days > 0
             else None
         )
@@ -646,6 +702,7 @@ alt="Web Analytics" referrerPolicy="no-referrer-when-downgrade"></a></div></nosc
         floor_str = floor_dt.strftime('%Y-%m-%d %H:%M:%S') if floor_dt else None
         effective_start_str = effective_start_dt.strftime('%Y-%m-%d %H:%M:%S') if effective_start_dt else None
         effective_start_iso = effective_start_dt.strftime('%Y-%m-%dT%H:%M:%S') if effective_start_dt else None
+        template_fp = self._template_fingerprint()
 
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
@@ -708,6 +765,11 @@ alt="Web Analytics" referrerPolicy="no-referrer-when-downgrade"></a></div></nosc
                     "preorder": row['preorder_qty'],
                 })
 
+            # Raw DB timestamps BEFORE carry-forward and synthetic `now` extension
+            raw_timestamps = [r['x'] for r in price_history] + [r['x'] for r in stock_history]
+            last_change_raw = max(raw_timestamps) if raw_timestamps else None
+            last_change_display = self._format_display_ts(last_change_raw, now)
+
             # Rolling boundary carry-forward ONLY once rolling window advances past floor_dt
             if effective_start_dt is not None and (floor_dt is None or effective_start_dt > floor_dt):
                 if floor_str is not None:
@@ -747,6 +809,19 @@ alt="Web Analytics" referrerPolicy="no-referrer-when-downgrade"></a></div></nosc
                         "preorder": carry_row['preorder_qty'],
                     })
 
+            # Deterministic content hash BEFORE appending synthetic `now_str` extension points
+            hash_payload = {
+                "template_fp": template_fp,
+                "name": p['name'],
+                "url": p['url'],
+                "price_history": price_history,
+                "stock_history": stock_history,
+                "last_change": last_change_display,
+            }
+            content_hash = hashlib.sha256(
+                json.dumps(hash_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+
             # Extend final points to NOW to draw the graph until current time
             if price_history and price_history[-1]['x'] != now_str:
                 price_history.append({"x": now_str, "y": price_history[-1]['y']})
@@ -762,6 +837,8 @@ alt="Web Analytics" referrerPolicy="no-referrer-when-downgrade"></a></div></nosc
                 "url": p['url'],
                 "price_history": price_history,
                 "stock_history": stock_history,
+                "content_hash": content_hash,
+                "last_change_display": last_change_display,
                 "stock_meta": {
                     "window_days": self.stock_window_days,
                     "start_date": (self.stock_start_date or "").strip() or None,
@@ -772,15 +849,31 @@ alt="Web Analytics" referrerPolicy="no-referrer-when-downgrade"></a></div></nosc
         conn.close()
         return results
 
-    def generate_htmls(self, product_ids=None, now: datetime = None):
-        """Генерує локальні HTML файли. Якщо product_ids задано, бере тільки їх."""
+    def generate_htmls(self, product_ids=None, now: datetime = None, only_changed: bool = False):
+        """Генерує локальні HTML файли. Якщо product_ids задано, бере тільки їх.
+        Якщо only_changed=True, пропускає товари, чий content_hash уже вивантажено.
+        """
+        self._pending_uploads = {}
+        uploaded_hashes = {}
+        if only_changed:
+            conn = sqlite3.connect(self.db_path)
+            try:
+                self._ensure_upload_table(conn)
+                uploaded_hashes = self._load_uploaded_hashes(conn)
+            finally:
+                conn.close()
+
         data = self.extract_data(product_ids=product_ids, now=now)
         generated_files = []
-        now_str = (now or datetime.now()).strftime("%d.%m.%Y %H:%M:%S")
+        skipped_count = 0
 
         for p_id, p_data in data.items():
             if not p_data['price_history'] and not p_data['stock_history']:
                 continue # Skip if completely empty
+
+            if only_changed and uploaded_hashes.get(p_id) == p_data['content_hash']:
+                skipped_count += 1
+                continue
 
             json_data = json.dumps({
                 "price_history": p_data['price_history'],
@@ -793,7 +886,7 @@ alt="Web Analytics" referrerPolicy="no-referrer-when-downgrade"></a></div></nosc
             ).replace(
                 "{product_url}", p_data['url']
             ).replace(
-                "{last_updated}", now_str
+                "{last_updated}", p_data['last_change_display']
             ).replace(
                 "{__DATA__}", json_data
             )
@@ -803,12 +896,19 @@ alt="Web Analytics" referrerPolicy="no-referrer-when-downgrade"></a></div></nosc
             html_content = self._inject_statcounter(html_content)
 
             graph_id = p_data['graph_id']
-            file_path = os.path.join(self.output_dir, f"graph_{graph_id}.html")
+            remote_name = f"graph_{graph_id}.html"
+            file_path = os.path.join(self.output_dir, remote_name)
             with open(file_path, 'w', encoding='utf-8') as f:
                 f.write(html_content)
-                
-            generated_files.append((file_path, f"graph_{graph_id}.html"))
-            
+
+            self._pending_uploads[remote_name] = (p_id, graph_id, p_data['content_hash'])
+            generated_files.append((file_path, remote_name))
+
+        if only_changed:
+            logger.info(
+                f"Графіки (only_changed): до вивантаження {len(generated_files)}, пропущено без змін {skipped_count}."
+            )
+
         return generated_files
 
     def capture_screenshots(self, driver, files):
@@ -853,57 +953,86 @@ alt="Web Analytics" referrerPolicy="no-referrer-when-downgrade"></a></div></nosc
         return png_files
 
     def upload_to_sftp(self, files):
-        """Завантажує згенеровані файли на SFTP сервер"""
+        """Завантажує згенеровані файли на SFTP сервер і фіксує їх хеші в graph_uploads."""
+        uploaded_names = []
         if not files:
             logger.info("Немає файлів для вивантаження.")
-            return
+            return uploaded_names
 
         logger.info(f"Підключення до SFTP {self.ftp_host}...")
+        client = None
+        sftp = None
+        conn = None
         try:
             import paramiko
             client = paramiko.SSHClient()
             client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
             client.connect(hostname=self.ftp_host, username=self.ftp_user, password=self.ftp_pass, timeout=15)
-            
+
             sftp = client.open_sftp()
-            
+
             if self.ftp_dir and self.ftp_dir != '/':
                 try:
                     sftp.chdir(self.ftp_dir)
                 except Exception as e:
                     logger.warning(f"Could not change to FTP_DIR {self.ftp_dir}: {e}")
-            
+
+            conn = sqlite3.connect(self.db_path)
+            self._ensure_upload_table(conn)
+
             for local_path, remote_name in files:
                 logger.info(f"Uploading {remote_name}...")
                 sftp.put(local_path, remote_name)
-                
-            sftp.close()
-            client.close()
-            logger.info(f"✅ Успішно завантажено {len(files)} графіків на сервер!")
-            
-            # Очищення локальних тимчасових файлів після успішного завантаження
-            for local_path, _ in files:
+                uploaded_names.append(remote_name)
+
+                pending = self._pending_uploads.get(remote_name)
+                if pending:
+                    p_id, graph_id, content_hash = pending
+                    self._mark_uploaded(conn, p_id, graph_id, content_hash)
+
                 try:
-                    if local_path.endswith('.html'):
+                    if local_path.endswith('.html') and os.path.exists(local_path):
                         os.remove(local_path)
                 except Exception as e:
                     logger.warning(f"Не вдалося видалити тимчасовий файл {local_path}: {e}")
+
+            logger.info(f"✅ Успішно завантажено {len(uploaded_names)} графіків на сервер!")
             logger.info("🧹 Локальні тимчасові файли очищено.")
 
         except Exception as e:
             logger.error(f"❌ Помилка SFTP: {e}")
+        finally:
+            if conn:
+                conn.close()
+            if sftp:
+                try:
+                    sftp.close()
+                except Exception:
+                    pass
+            if client:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+        return uploaded_names
 
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Генератор графіків історії для NKON Monitor")
     parser.add_argument("--local-only", action="store_true", help="Згенерувати HTML тільки локально, без завантаження на FTP")
+    parser.add_argument("--force", action="store_true", help="Примусово перегенерувати й вивантажити всі графіки, ігноруючи історію завантажень")
     args = parser.parse_args()
 
     visualizer = HistoryVisualizer()
-    files = visualizer.generate_htmls()
-    logger.info(f"Згенеровано {len(files)} HTML файлів.")
-    
     if args.local_only:
+        files = visualizer.generate_htmls(only_changed=False)
+        logger.info(f"Згенеровано {len(files)} HTML файлів.")
         logger.info("Режим --local-only: Файли залишені в директорії html_output/. Вивантаження на FTP пропущено.")
     else:
-        visualizer.upload_to_sftp(files)
+        files = visualizer.generate_htmls(only_changed=not args.force)
+        logger.info(f"Згенеровано {len(files)} HTML файлів.")
+        if files:
+            visualizer.upload_to_sftp(files)
+        else:
+            logger.info("⏭️ Графіки не змінились — вивантаження по SFTP пропущено.")

@@ -51,6 +51,17 @@ class HistoryDB:
                 FOREIGN KEY (product_id) REFERENCES products (id)
             )
         ''')
+
+        # Таблиця відстеження останніх вивантажених графіків
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS graph_uploads (
+                product_id INTEGER PRIMARY KEY,
+                graph_id TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                uploaded_at DATETIME NOT NULL,
+                FOREIGN KEY (product_id) REFERENCES products (id)
+            )
+        ''')
         self.conn.commit()
         logger.info(f"База даних {self.db_path} ініціалізована та готова до роботи.")
 

@@ -1478,9 +1478,11 @@ class NkonMonitor:
                     try:
                         logger.info("Генерація та вивантаження графіків історії...")
                         visualizer = HistoryVisualizer()
-                        files = visualizer.generate_htmls()
+                        files = visualizer.generate_htmls(only_changed=True)
                         if files:
                             visualizer.upload_to_sftp(files)
+                        else:
+                            logger.info("⏭️ Графіки не змінились — вивантаження по SFTP пропущено.")
                     except Exception as e:
                         logger.error(f"Помилка при обробці графіків візуалізації: {e}")
             else:
