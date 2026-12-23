@@ -23,6 +23,7 @@ from bs4 import BeautifulSoup
 
 import settings
 from db_manager import HistoryDB
+from fetcher import FetchError, build_fetcher
 from utils import clean_price, extract_capacity, shorten_name, mask_sensitive, extract_grade
 from telegram_notifier import TelegramNotifier
 try:
@@ -31,23 +32,10 @@ except ImportError:
     HistoryVisualizer = None
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
-from webdriver_manager.chrome import ChromeDriverManager
-import zipfile
-
-try:
-    import undetected_chromedriver as uc
-except ImportError as e:
-    print(f"CRITICAL ERROR: undetected-chromedriver is not installed or cannot be imported: {e}")
-    print("Please run: venv\\Scripts\\pip.exe install undetected-chromedriver")
-    sys.exit(1)
-except Exception as e:
-    print(f"CRITICAL ERROR during undetected-chromedriver import: {e}")
-    sys.exit(1)
 
 # Налаштування логування
 handler = RotatingFileHandler(
@@ -125,6 +113,10 @@ class NkonMonitor:
             logger.info(f"🌐 Проксі для requests налаштовано: {settings.PROXY_HOST}:{settings.PROXY_PORT}")
 
         self.telegram = TelegramNotifier(self.config, self.session)
+        self.last_raw_item_count = 0
+        self.last_fetch_via = None
+        self._driver = None
+        self.fetcher = None
         
 
             
@@ -227,142 +219,62 @@ class NkonMonitor:
             
         self.stock_cumulative_diffs[msg_key] = rec_all_diffs
 
-    def _create_proxy_auth_extension(self, proxy_host, proxy_port, proxy_user, proxy_pass, plugin_path):
-        """Створення розширення для авторизації на проксі в Chrome"""
-        manifest_json = """
-        {
-            "version": "1.0.0",
-            "manifest_version": 2,
-            "name": "Chrome Proxy",
-            "permissions": [
-                "proxy",
-                "tabs",
-                "unlimitedStorage",
-                "storage",
-                "<all_urls>",
-                "webRequest",
-                "webRequestBlocking"
-            ],
-            "background": {
-                "scripts": ["background.js"]
-            },
-            "minimum_chrome_version":"22.0.0"
-        }
-        """
-
-        background_js = """
-        var config = {
-                mode: "fixed_servers",
-                rules: {
-                  singleProxy: {
-                    scheme: "http",
-                    host: "%s",
-                    port: parseInt(%s)
-                  },
-                  bypassList: ["localhost"]
-                }
-              };
-
-        chrome.proxy.settings.set({value: config, scope: "regular"}, function() {});
-
-        function callbackFn(details) {
-            return {
-                authCredentials: {
-                    username: "%s",
-                    password: "%s"
-                }
-            };
-        }
-
-        chrome.webRequest.onAuthRequired.addListener(
-                    callbackFn,
-                    {urls: ["<all_urls>"]},
-                    ['blocking']
-        );
-        """ % (proxy_host, proxy_port, proxy_user, proxy_pass)
-
-        with zipfile.ZipFile(plugin_path, 'w') as zp:
-            zp.writestr("manifest.json", manifest_json)
-            zp.writestr("background.js", background_js)
-
     def _init_driver(self):
-        """Ініціалізація Selenium Driver (з підтримкою UC та проксі)"""
-        proxy_host = settings.PROXY_HOST
-        proxy_port = settings.PROXY_PORT
-        proxy_user = settings.PROXY_USER
-        proxy_pass = settings.PROXY_PASS
+        """Ініціалізація Selenium Chrome через Selenium Manager (без uc та підробленого UA)."""
+        options = Options()
+        options.add_argument('--headless=new')
+        options.add_argument('--no-sandbox')
+        options.add_argument('--disable-dev-shm-usage')
+        options.add_argument('--disable-gpu')
+        options.add_argument('--window-size=1920,1080')
+        options.add_argument('--lang=uk-UA')
+        options.add_argument('--disable-blink-features=AutomationControlled')
 
-    def _init_driver(self):
-        """
-        Ініціалізація Selenium драйвера.
-        """
-        proxy_host = settings.PROXY_HOST
-        proxy_port = settings.PROXY_PORT
-        proxy_user = settings.PROXY_USER
-        proxy_pass = settings.PROXY_PASS
+        local_proxy = os.getenv('CHROME_PROXY_SERVER') or settings.CHROME_PROXY_SERVER
+        if local_proxy:
+            options.add_argument(f'--proxy-server={local_proxy}')
+            logger.info(f"🌐 Локальний проксі для Chrome налаштовано: {local_proxy}")
+        elif settings.PROXY_HOST and settings.PROXY_PORT and not settings.PROXY_USER:
+            options.add_argument(f'--proxy-server={settings.PROXY_HOST}:{settings.PROXY_PORT}')
+            logger.info(f"🌐 Проксі без авторизації для Chrome: {settings.PROXY_HOST}:{settings.PROXY_PORT}")
+        elif settings.PROXY_HOST and settings.PROXY_PORT and settings.PROXY_USER:
+            logger.warning(
+                "⚠️ PROXY_USER задано, але MV2-розширення для авторизації не працює в Chrome 138+. "
+                "Використайте локальний форвардер без пароля (CHROME_PROXY_SERVER) або whitelist IP."
+            )
 
-        use_uc = uc is not None
-        
-        def setup_options():
-            if use_uc:
-                options = uc.ChromeOptions()
-            else:
-                options = Options()
+        driver = webdriver.Chrome(options=options)
+        logger.info(f"🧭 Chrome {driver.capabilities.get('browserVersion')} запущено")
+        return driver
 
-            options.add_argument('--headless')
-            options.add_argument('--no-sandbox')
-            options.add_argument('--disable-dev-shm-usage')
-            options.add_argument('--disable-gpu')
-            options.add_argument('--window-size=1920,1080')
-            options.add_argument('--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
-            
-            # Налаштування проксі для Chrome
-            if proxy_host and proxy_port:
-                if proxy_user and proxy_pass:
-                    plugin_path = os.path.join(os.getcwd(), 'proxy_auth_plugin.zip')
-                    self._create_proxy_auth_extension(proxy_host, proxy_port, proxy_user, proxy_pass, plugin_path)
-                    options.add_extension(plugin_path)
-                    logger.info(f"🌐 Проксі з авторизацією налаштовано (Extension): {proxy_host}:{proxy_port}")
-                else:
-                    options.add_argument(f'--proxy-server={proxy_host}:{proxy_port}')
-                    logger.info(f"🌐 Проксі без авторизації налаштовано: {proxy_host}:{proxy_port}")
-            return options
+    def _get_driver(self):
+        """Лінивий запуск Selenium драйвера (створюється лише коли реально потрібен)."""
+        if self._driver is None:
+            self._driver = self._init_driver()
+        return self._driver
 
-        if use_uc:
-            try:
-                # Визначаємо стратегію запуску залежно від ОС
-                is_linux = os.name == 'posix'
+    @staticmethod
+    def _validate_catalog_html(html: str) -> Optional[str]:
+        soup = BeautifulSoup(html or '', 'html.parser')
+        items = soup.find_all('li', class_='product-item')
+        if not items:
+            return "no product-item cards in catalog HTML"
+        return None
 
-                if is_linux:
-                    # На Linux (прод) відразу використовуємо webdriver-manager, щоб уникнути конфліктів версій
-                    logger.info("🐧 Linux detected: використовуємо webdriver-manager для автоматичного підбору ChromeDriver")
-                    options = setup_options()
-                    driver_path = ChromeDriverManager().install()
-                    return uc.Chrome(options=options, driver_executable_path=driver_path)
-                else:
-                    # На Windows спочатку пробуємо стандарт (він тут стабільніший)
-                    try:
-                        options = setup_options()
-                        return uc.Chrome(options=options)
-                    except Exception as e:
-                        logger.warning(f"Стандартний запуск UC не вдався ({e}), використовуємо фолбек через webdriver-manager...")
-                        options = setup_options()
-                        driver_path = ChromeDriverManager().install()
-                        return uc.Chrome(options=options, driver_executable_path=driver_path)
-            except Exception as e:
-                logger.error(f"❌ Помилка ініціалізації UC: {e}")
-                logger.critical("🚫 Виконання без undetected-chromedriver ЗАБОРОНЕНО. Вихід...")
-                sys.exit(1)
-        
-        # Якщо ми тут, значить use_uc було False (хоча при обов'язковому імпорті це малоймовірно)
-        logger.critical("🚫 undetected-chromedriver не знайдений. Вихід...")
-        sys.exit(1)
+    def fetch_page(self, url: str) -> str:
+        """Завантаження сторінки через ланцюг маршрутів (curl_cffi -> curl -> selenium)."""
+        if self.fetcher is None:
+            self.fetcher = build_fetcher(self._get_driver, wait_class='product-item')
+        page = self.fetcher.get(url, validate=self._validate_catalog_html)
+        self.last_fetch_via = page.via
+        logger.info(f"✅ {url} отримано через {page.via} (HTTP {page.status}, {len(page.html)} bytes)")
+        return page.html
 
     def fetch_page_with_selenium(self, url: str, driver=None) -> str:
         """
-        Завантаження сторінки з використанням Selenium
+        Завантаження сторінки з використанням Selenium (резервний метод)
         """
-        logger.info(f"Завантаження сторінки: {url}")
+        logger.info(f"Завантаження сторінки через Selenium: {url}")
         
         local_driver = False
         if driver is None:
@@ -370,60 +282,64 @@ class NkonMonitor:
             local_driver = True
             
         try:
-            # Anti-ban delay
             delay = random.uniform(2, 5)
             logger.info(f"Anti-ban затримка: {delay:.2f} сек...")
             time.sleep(delay)
             
             driver.get(url)
-            time.sleep(5) # JS Load delay
+            time.sleep(5)
             
             try:
                 WebDriverWait(driver, 15).until(
                     EC.presence_of_element_located((By.CLASS_NAME, "product-item"))
                 )
-            except:
+            except Exception:
                 pass
                 
-            html = driver.page_source
-            return html
+            return driver.page_source
         finally:
             if local_driver and driver:
                 driver.quit()
             
-    def _fetch_delivery_date_details(self, url: str, driver) -> Optional[str]:
+    def _fetch_delivery_date_details(self, url: str, driver=None) -> Optional[str]:
         """
-        Отримання дати доставки через Selenium (бо requests блокує 403)
+        Отримання дати доставки: спочатку через HTTP-ланцюг (fetcher), Selenium лише як fallback.
         """
         logger.info(f"Отримання дати доставки із {url}")
-        
-        # Рандомізована затримка 2с +- кілька десятих (людська поведінка)
-        base_delay = self.config.get('detail_fetch_delay', 2.0)
-        actual_delay = random.uniform(base_delay - 0.2, base_delay + 0.5)
-        # logger.info(f"Затримка перед запитом: {actual_delay:.2f} сек...")
-        time.sleep(actual_delay)
-        
         try:
-            driver.get(url)
-            # Очікування конкретного елемента
-            try:
-                WebDriverWait(driver, 10).until(
-                    EC.presence_of_element_located((By.CLASS_NAME, "ampreorder-observed"))
-                )
-                time.sleep(0.3)  # Невелика пауза для стабілізації тексту
-            except:
-                pass # Пропускаємо warning, далі напишемо що дату не знайдено
-            
-            soup = BeautifulSoup(driver.page_source, 'html.parser')
+            if self.fetcher is None:
+                self.fetcher = build_fetcher(self._get_driver, wait_class='ampreorder-observed')
+            page = self.fetcher.get(url)
+            soup = BeautifulSoup(page.html, 'html.parser')
             date_elem = soup.select_one('.ampreorder-observed')
             if date_elem:
                 match = re.search(r'(\d{1,2})-(\d{1,2})-(\d{4})', date_elem.get_text())
                 if match:
                     d, m, y = match.groups()
                     extracted_date = f"{int(d):02d}-{int(m):02d}-{y}"
-                    logger.info(f"  └── Знайдено дату: {extracted_date}")
+                    logger.info(f"  └── Знайдено дату: {extracted_date} (через {page.via})")
                     return extracted_date
-            
+
+            # Якщо дати немає в серверному HTML, а driver вже передано — спробуємо через нього
+            if driver is not None and page.via != 'selenium':
+                driver.get(url)
+                try:
+                    WebDriverWait(driver, 10).until(
+                        EC.presence_of_element_located((By.CLASS_NAME, "ampreorder-observed"))
+                    )
+                    time.sleep(0.3)
+                except Exception:
+                    pass
+                soup = BeautifulSoup(driver.page_source, 'html.parser')
+                date_elem = soup.select_one('.ampreorder-observed')
+                if date_elem:
+                    match = re.search(r'(\d{1,2})-(\d{1,2})-(\d{4})', date_elem.get_text())
+                    if match:
+                        d, m, y = match.groups()
+                        extracted_date = f"{int(d):02d}-{int(m):02d}-{y}"
+                        logger.info(f"  └── Знайдено дату: {extracted_date} (через selenium)")
+                        return extracted_date
+
             logger.info("  └── Дату не знайдено")
             return None
         except Exception as e:
@@ -487,17 +403,22 @@ class NkonMonitor:
             error_selector = ".message-error, .mage-error, .message.error"
             error_elems = soup.select(error_selector)
             if error_elems:
-                text = error_elems[-1].get_text(strip=True)
                 patterns = [
                     r'only\s+(\d+)\s+left',
                     r'most\s+you\s+can\s+purchase\s+is\s+(\d+)',
                     r'максимальна\s+кількість\s+.*?\s+(\d+)',
                     r'залишилося\s+лише\s+(\d+)'
                 ]
-                for pattern in patterns:
-                    match = re.search(pattern, text, re.IGNORECASE)
-                    if match:
-                        return ('error', int(match.group(1)))
+                
+                # Перевіряємо ВСІ елементи помилок, а не тільки останній
+                combined_text = ' | '.join(el.get_text(strip=True) for el in error_elems)
+                for error_el in error_elems:
+                    text = error_el.get_text(strip=True)
+                    for pattern in patterns:
+                        match = re.search(pattern, text, re.IGNORECASE)
+                        if match:
+                            return ('error', int(match.group(1)))
+                text = combined_text
                 
                 # Специфічні фрази для нульового залишку (тільки явна відсутність)
                 zero_stock_patterns = [
@@ -727,6 +648,7 @@ class NkonMonitor:
         
         # Magento 2 StructurE: li.product-item
         product_items = soup.find_all('li', class_='product-item')
+        self.last_raw_item_count = len(product_items)
         
         logger.info(f"Знайдено {len(product_items)} товарів на сторінці")
         
@@ -801,29 +723,77 @@ class NkonMonitor:
             'timestamp': datetime.now().isoformat()
         }
     
+    # Тексти кнопок у каталозі NKON (UA/EN)
+    PREORDER_TEXTS = ('передзамовлення', 'pre-order', 'preorder', 'pre order')
+    INSTOCK_TEXTS = ('додати до кошика', 'в кошик', 'add to cart')
+    OUT_TEXTS = ('підписатися на сповіщення', 'немає в наявності', 'out of stock', 'notify')
+
     def _check_stock_status(self, item) -> Optional[str]:
         """
-        Перевірка статусу наявності товару
-        
-        Args:
-            item: BeautifulSoup елемент товару
-            
-        Returns:
-            'in_stock', 'preorder' або None (якщо out of stock)
+        Перевірка статусу наявності товару за текстом кнопки з fallback на CSS-класи.
         """
-        # Пошук кнопки Add to Cart (більш гнучкий селектор)
-        add_to_cart = item.find('button', class_=lambda c: c and ('btn--cart' in c or 'btn-cart' in c))
-        
-        if not add_to_cart:
-            return None  # Немає кнопки = out of stock
-        
-        # Перевірка на pre-order (синя кнопка)
-        classes = ' '.join(add_to_cart.get('class', []))
-        if 'btn--cart--preorder' in classes or 'preorder' in classes.lower():
-            return 'preorder'
-        
-        # Інакше - in stock (зелена кнопка)
-        return 'in_stock'
+        for btn in item.find_all('button'):
+            text = ' '.join(btn.get_text(' ', strip=True).split()).lower()
+            label = f"{text} {(btn.get('title') or '').lower()}"
+            classes = ' '.join(btn.get('class', [])).lower()
+
+            if any(t in label for t in self.OUT_TEXTS) or 'stockalert' in classes:
+                continue
+            if any(t in label for t in self.PREORDER_TEXTS) or 'preorder' in classes:
+                return 'preorder'
+            if (
+                any(t in label for t in self.INSTOCK_TEXTS)
+                or 'btn--cart' in classes
+                or 'btn-cart' in classes
+                or 'tocart' in classes
+            ):
+                return 'in_stock'
+        return None
+
+    def _abort_run(self, reason: str, dry_run: bool = False) -> None:
+        """Стан НЕ зберігаємо, підписникам нічого не шлемо, адміну одне повідомлення на 3 год."""
+        logger.error(f"🛑 Запуск перервано: {reason}")
+        admin = os.getenv('ADMIN_CHAT_ID') or settings.ADMIN_CHAT_ID
+        flag = 'last_alert.txt'
+        if not dry_run and admin:
+            if not (os.path.exists(flag) and time.time() - os.path.getmtime(flag) < 3 * 3600):
+                try:
+                    self.telegram.send_telegram_message(f"⚠️ NKON-інформер: {reason}", chat_ids={str(admin)})
+                    with open(flag, 'w', encoding='utf-8') as f:
+                        f.write(datetime.now().isoformat())
+                except Exception as exc:
+                    logger.warning(f"Не вдалося надіслати alert адміну: {exc}")
+
+    def _sanity_ok(self, products: List[Dict], dry_run: bool = False) -> bool:
+        """Запобіжник проти порожнього стану та хибної розсилки."""
+        raw = getattr(self, 'last_raw_item_count', 0)
+        if raw == 0:
+            self._abort_run(
+                "На сторінці 0 карток товарів: змінилась верстка або сайт віддав заглушку",
+                dry_run=dry_run,
+            )
+            return False
+
+        counter_file = 'empty_runs.txt'
+        if not products and len(self.previous_state) >= 3:
+            try:
+                n = int(open(counter_file, 'r', encoding='utf-8').read().strip() or 0) + 1 if os.path.exists(counter_file) else 1
+            except Exception:
+                n = 1
+            with open(counter_file, 'w', encoding='utf-8') as f:
+                f.write(str(n))
+            if n < 3:
+                self._abort_run(
+                    f"{raw} карток, але 0 у наявності, спроба {n}/3",
+                    dry_run=dry_run,
+                )
+                return False
+        elif os.path.exists(counter_file):
+            try:
+                os.remove(counter_file)
+            except OSError:
+                pass
+        return True
     
     def detect_changes(self, current_products: List[Dict]) -> Dict:
         """
@@ -987,28 +957,32 @@ class NkonMonitor:
             effective_fetch_dates = any([r.get('fetch_delivery_dates', settings.FETCH_DELIVERY_DATES) for r in settings.RECIPIENTS])
             effective_fetch_stock = any([r.get('fetch_real_stock', settings.FETCH_REAL_STOCK) for r in settings.RECIPIENTS])
 
-        driver = None
+        self._driver = None
+        self.fetcher = build_fetcher(self._get_driver, wait_class='product-item')
         products = []
         try:
             if not no_fetch:
-                # Ініціалізація драйвера
-                driver = self._init_driver()
-                
-                # Завантаження сторінок з пагінацією
+                # Завантаження сторінок з пагінацією (HTTP-first, Selenium лише fallback)
                 url = settings.NKON_URL
                 
                 current_url = url
                 page_num = 1
                 max_pages = 5
+                total_raw_items = 0
                 
                 while current_url and page_num <= max_pages:
                     if page_num > 1:
                         logger.info(f"Перехід до сторінки {page_num}: {current_url}")
                     
-                    html = self.fetch_page_with_selenium(current_url, driver=driver)
+                    try:
+                        html = self.fetch_page(current_url)
+                    except FetchError as fetch_err:
+                        self._abort_run(f"Каталог не завантажено: {fetch_err}", dry_run=dry_run)
+                        return
                     
                     # Парсинг товарів з поточної сторінки
                     page_products = self.parse_products(html)
+                    total_raw_items += self.last_raw_item_count
                     
                     # Попередня фільтрація за ефективною мінімальною ємністю
                     page_products = [p for p in page_products if p['capacity'] >= effective_min_ah]
@@ -1021,8 +995,12 @@ class NkonMonitor:
                     else:
                         break
                 
+                self.last_raw_item_count = total_raw_items
                 if page_num > 1:
                     logger.info(f"Загалом знайдено {len(products)} товарів (>={effective_min_ah}Ah) на {page_num} сторінках")
+
+                if not self._sanity_ok(products, dry_run=dry_run):
+                    return
                 
                 # Додатково: отримання деталей
                 if effective_fetch_dates or effective_fetch_stock:
@@ -1031,9 +1009,9 @@ class NkonMonitor:
                     if target_items:
                         logger.info(f"Збір деталей для {len(target_items)} товарів (Dates={effective_fetch_dates}, Stock={effective_fetch_stock})...")
                         for p in target_items:
-                            # 1. Дата доставки
+                            # 1. Дата доставки (HTTP-first)
                             if effective_fetch_dates:
-                                date = self._fetch_delivery_date_details(p['link'], driver=driver)
+                                date = self._fetch_delivery_date_details(p['link'], driver=self._driver)
                                 if date:
                                     p['delivery_date'] = date
                                     if p['stock_status'] == 'in_stock':
@@ -1045,13 +1023,14 @@ class NkonMonitor:
                                     if old_p and old_p.get('stock_status') == 'preorder' and old_p.get('delivery_date'):
                                         p['delivery_date'] = old_p['delivery_date']
                             
-                            # 2. Реальний залишок — адаптивний пошук для preorder та in_stock товарів.
+                            # 2. Реальний залишок — ліниво запускаємо Chrome лише тут.
                             if effective_fetch_stock and p['stock_status'] in ('preorder', 'in_stock'):
                                 key = f"{p['link']}_{p.get('capacity', '0')}"
                                 old_p = self.previous_state.get(key)
                                 prev_stock = old_p.get('real_stock') if old_p else None
                                 
-                                stock = self._fetch_real_stock(p['link'], driver=driver, prev_stock=prev_stock)
+                                stock_driver = self._get_driver()
+                                stock = self._fetch_real_stock(p['link'], driver=stock_driver, prev_stock=prev_stock)
                                 if stock is not None:
                                     p['real_stock'] = stock
                                     if stock == 0:
@@ -1272,16 +1251,16 @@ class NkonMonitor:
             
             raise
         finally:
-            if driver:
+            if self._driver:
                 try:
                     logger.info("Закриття Selenium драйвера...")
-                    driver.quit()
+                    self._driver.quit()
                 except Exception as e:
                     # Ignore harmless WinError 6 on Windows
                     if "WinError 6" not in str(e):
                         logger.warning(f"Note during driver close: {e}")
                 finally:
-                    driver = None
+                    self._driver = None
 
 
 def main():

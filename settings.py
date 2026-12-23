@@ -25,6 +25,9 @@ PROXY_HOST = os.getenv('PROXY_HOST', '')
 PROXY_PORT = os.getenv('PROXY_PORT', '')
 PROXY_USER = os.getenv('PROXY_USER', '')
 PROXY_PASS = os.getenv('PROXY_PASS', '')
+CHROME_PROXY_SERVER = os.getenv('CHROME_PROXY_SERVER', '')
+NKON_TRANSPORT_CHAIN = os.getenv('NKON_TRANSPORT_CHAIN', 'curl_cffi,curl,selenium')
+ADMIN_CHAT_ID = os.getenv('ADMIN_CHAT_ID', '')
 
 # --- Quiet Mode (Global Defaults) ---
 QUIET_HOURS_START = int(os.getenv('QUIET_HOURS_START', 21))

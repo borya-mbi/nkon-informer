@@ -54,15 +54,15 @@ def extract_grade(text: str) -> str:
     Витягування грейду (Grade A/B) з назви
     Підтримує англійську (Grade) та українську (Клас) версії
     """
-    # Grade A, Grade A-, Клас A, Група A, B-Grade тощо
-    match = re.search(r'(?i)(?:(?:Grade|Клас|Група)\s*[A-BА-Б][-+]?|[A-BА-Б]-Grade)', text)
+    # Grade A, Grade A-, Group A, Class A, Клас A, Група A, B-Grade тощо
+    match = re.search(r'(?i)(?:(?:Grade|Group|Class|Клас|Група)\s*[A-BА-Б][-+]?|[A-BА-Б]-Grade)', text)
     if match:
         grade = match.group(0)
         # Нормалізація: B-Grade -> Grade B
         if len(grade) > 1 and grade[1] == '-': 
             return f"Grade {grade[0]}"
-        # Клас A -> Grade A, Група A -> Grade A
-        grade = re.sub(r'(?i)(Клас|Група)', 'Grade', grade)
+        # Клас A -> Grade A, Група A -> Grade A, Group A -> Grade A, Class A -> Grade A
+        grade = re.sub(r'(?i)(Group|Class|Клас|Група)', 'Grade', grade)
         # Нормалізація літер (Кирилиця А/Б -> Латиниця A/B)
         grade = grade.replace('А', 'A').replace('Б', 'B')
         grade = grade.title()  # grade a -> Grade A
@@ -75,8 +75,8 @@ def shorten_name(text: str) -> str:
     Підтримує англійську та українську версії
     """
     # 1. Видаляємо грейд (бо ми його показуємо окремо)
-    # Підтримка Grade/Клас/Група
-    text = re.sub(r'(?i)(?:(?:Grade|Клас|Група)\s*[A-BА-Б][-+]?|[A-BА-Б]-Grade)', '', text)
+    # Підтримка Grade/Group/Class/Клас/Група
+    text = re.sub(r'(?i)(?:(?:Grade|Group|Class|Клас|Група)\s*[A-BА-Б][-+]?|[A-BА-Б]-Grade)', '', text)
     
     # 2. Видаляємо технічні характеристики (бо вони зрозумілі з контексту)
     remove_words = [

@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Diagnostic script for nkon-informer.
+Checks local Chrome/Python versions, recent log errors, and what NKON returns
+over requests, curl_cffi, and system curl from this host/IP.
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+
+from bs4 import BeautifulSoup
+
+import settings
+
+
+def _run_cmd(cmd):
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, errors="replace")
+        return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+    except Exception as exc:
+        return -1, "", str(exc)
+
+
+def _inspect_html(label: str, status: int, html: str):
+    soup = BeautifulSoup(html or "", "html.parser")
+    items = soup.find_all("li", class_="product-item")
+    btn_samples = []
+    for item in items[:5]:
+        for btn in item.find_all("button"):
+            txt = " ".join(btn.get_text(" ", strip=True).split())
+            cls = " ".join(btn.get("class", []))
+            if txt or cls:
+                btn_samples.append(f"[{cls}] {txt[:50]}")
+    title = soup.title.get_text(strip=True) if soup.title else "(no title)"
+    print(f"[{label}] HTTP={status}, len={len(html)}, items={len(items)}, title={title!r}")
+    for sample in btn_samples[:6]:
+        print(f"   button: {sample}")
+
+
+def main():
+    print("=== NKON Diagnostic ===")
+    print(f"Python: {sys.version.split()[0]}")
+    print(f"NKON_URL: {settings.NKON_URL}")
+    print(f"PROXY configured: {bool(settings.PROXY_HOST and settings.PROXY_PORT)} (auth={bool(settings.PROXY_USER)})")
+
+    for chrome_bin in ("google-chrome", "chromium", "chromium-browser"):
+        path = shutil.which(chrome_bin)
+        if path:
+            rc, out, _ = _run_cmd([path, "--version"])
+            print(f"Chrome ({chrome_bin}): {out if rc == 0 else 'error'}")
+            break
+    else:
+        print("Chrome: not found in PATH")
+
+    log_path = "nkon_monitor.log"
+    if os.path.exists(log_path):
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+        err_lines = [l.rstrip() for l in lines if any(k in l for k in ("ERROR", "CRITICAL", "Знайдено", "отримано через", "Запуск перервано"))]
+        print(f"\nLast relevant log lines ({min(12, len(err_lines))}):")
+        for line in err_lines[-12:]:
+            print(f"  {line}")
+    else:
+        print("\nnkon_monitor.log: not found")
+
+    url = settings.NKON_URL
+    proxy = None
+    if settings.PROXY_HOST and settings.PROXY_PORT:
+        if settings.PROXY_USER and settings.PROXY_PASS:
+            proxy = f"http://{settings.PROXY_USER}:{settings.PROXY_PASS}@{settings.PROXY_HOST}:{settings.PROXY_PORT}"
+        else:
+            proxy = f"http://{settings.PROXY_HOST}:{settings.PROXY_PORT}"
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+
+    print("\n--- Transport probes ---")
+    # 1. requests
+    try:
+        import requests
+        r = requests.get(url, timeout=20, proxies=proxies)
+        _inspect_html("requests", r.status_code, r.text)
+    except Exception as exc:
+        print(f"[requests] ERROR: {exc}")
+
+    # 2. curl_cffi
+    try:
+        from curl_cffi import requests as cffi_requests
+        s = cffi_requests.Session(impersonate="chrome")
+        if proxies:
+            s.proxies = proxies
+        r = s.get(url, timeout=20, headers={"Accept-Language": "uk-UA,uk;q=0.9,en;q=0.8"})
+        _inspect_html("curl_cffi", r.status_code, r.text)
+    except ImportError:
+        print("[curl_cffi] not installed (pip install curl_cffi)")
+    except Exception as exc:
+        print(f"[curl_cffi] ERROR: {exc}")
+
+    # 3. system curl
+    curl_bin = shutil.which("curl")
+    if curl_bin:
+        marker = "__CODE__"
+        cmd = [curl_bin, "-sS", "-L", "--max-time", "20", "-w", f"\n{marker}:%{{http_code}}", url]
+        if proxy:
+            cmd.extend(["-x", proxy])
+        rc, out, err = _run_cmd(cmd)
+        if rc == 0 and f"\n{marker}:" in out:
+            html, code = out.rsplit(f"\n{marker}:", 1)
+            _inspect_html("curl", int(code.strip() or 0), html)
+        else:
+            print(f"[curl] ERROR rc={rc}: {err or out[:200]}")
+    else:
+        print("[curl] not found in PATH")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,8 +1,7 @@
 requests>=2.31.0
 beautifulsoup4>=4.12.0
-selenium>=4.16.0
-webdriver-manager>=4.0.1
+selenium>=4.27.0
+curl_cffi>=0.7
 python-dotenv>=1.0.0
 paramiko>=3.0.0  # Optional: for SFTP chart upload
-undetected-chromedriver>=3.5.5
 setuptools
