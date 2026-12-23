@@ -123,6 +123,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
         .range-pills {
             display: flex;
+            flex-wrap: wrap;
             gap: 6px;
         }
         .range-pill {
@@ -223,6 +224,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     <span class="period-badge" id="stock-period-label">Вікно: 3 міс</span>
                 </div>
                 <div class="range-pills" id="stock-range-pills">
+                    <button type="button" class="range-pill" data-days="1">1д</button>
+                    <button type="button" class="range-pill" data-days="3">3д</button>
                     <button type="button" class="range-pill" data-days="7">7д</button>
                     <button type="button" class="range-pill" data-days="30">30д</button>
                     <button type="button" class="range-pill active" data-days="90">3 міс</button>
@@ -269,6 +272,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             const yyyy = d.getFullYear();
             return `${dd}.${mm}.${yyyy}`;
         };
+        const fmtDateTime = (iso) => {
+            const d = new Date(iso);
+            if (isNaN(d.getTime())) return '';
+            const dd = String(d.getDate()).padStart(2, '0');
+            const mm = String(d.getMonth() + 1).padStart(2, '0');
+            const hh = String(d.getHours()).padStart(2, '0');
+            const mi = String(d.getMinutes()).padStart(2, '0');
+            return `${dd}.${mm} ${hh}:${mi}`;
+        };
         const toLocalIso = (ms) => {
             const d = new Date(ms);
             const pad = (v) => String(v).padStart(2, '0');
@@ -293,7 +305,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
         // Stock Chart (Stacked Area with Range Selector & Insights)
         let stockChartInstance = null;
-        const rangeLabels = { 7: '7д', 30: '30д', 90: '3 міс' };
+        const rangeLabels = { 1: '1д', 3: '3д', 7: '7д', 30: '30д', 90: '3 міс' };
         const stockHistoryAll = dashboardData.stock_history || [];
         const stockMeta = dashboardData.stock_meta || {};
 
@@ -332,7 +344,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
             const labelPrefix = rangeLabels[rangeDays] || `${rangeDays}д`;
             const startIso = points.length ? points[0].x : stockMeta.effective_start;
-            const startText = startIso ? fmtDate(startIso) : '';
+            const startText = startIso ? (rangeDays <= 3 ? fmtDateTime(startIso) : fmtDate(startIso)) : '';
             periodEl.innerText = startText ? `Вікно: ${labelPrefix} · з ${startText}` : `Вікно: ${labelPrefix}`;
 
             if (!points.length) {
