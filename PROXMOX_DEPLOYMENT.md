@@ -352,19 +352,25 @@ crontab -e
 Додайте наступний рядок (запуск щодня о 9:00):
 
 ```cron
-0 9 * * * cd /root/nkon-informer && /root/nkon-informer/venv/bin/python /root/nkon-informer/nkon_monitor.py >> /root/nkon-informer/nkon_cron.log 2>&1
+0 9 * * * cd /root/nkon-informer && /root/nkon-informer/venv/bin/python /root/nkon-informer/nkon_monitor.py --no-stdout-log >> /root/nkon-informer/nkon_cron.log 2>&1
 ```
+
+> [!TIP]
+> **Оптимізація записів на диск (ZFS / SSD):** Прапорець `--no-stdout-log` (або `LOG_TO_STDOUT=false` у `.env`) вимикає дублювання звичайних INFO-логів у `nkon_cron.log` — вони пишуться лише в `nkon_monitor.log` (із вбудованою ротацією), а `nkon_cron.log` лишається порожнім до першої неперехопленої помилки/traceback. Ефемерні файли (`last_proxy.txt`, `empty_runs.txt`, `last_alert.txt`) на Linux автоматично зберігаються в RAM (`/dev/shm/nkon-informer`).
 
 **Інші розклади:**
 ```cron
+# Кожні 15 хвилин (96 запусків/день — оптимально із --no-stdout-log та /dev/shm)
+*/15 * * * * cd /root/nkon-informer && /root/nkon-informer/venv/bin/python /root/nkon-informer/nkon_monitor.py --no-stdout-log >> /root/nkon-informer/nkon_cron.log 2>&1
+
 # Кожні 6 годин
-0 */6 * * * cd /root/nkon-informer && /root/nkon-informer/venv/bin/python /root/nkon-informer/nkon_monitor.py >> /root/nkon-informer/nkon_cron.log 2>&1
+0 */6 * * * cd /root/nkon-informer && /root/nkon-informer/venv/bin/python /root/nkon-informer/nkon_monitor.py --no-stdout-log >> /root/nkon-informer/nkon_cron.log 2>&1
 
 # Тричі на день (9:00, 15:00, 21:00)
-0 9,15,21 * * * cd /root/nkon-informer && /root/nkon-informer/venv/bin/python /root/nkon-informer/nkon_monitor.py >> /root/nkon-informer/nkon_cron.log 2>&1
+0 9,15,21 * * * cd /root/nkon-informer && /root/nkon-informer/venv/bin/python /root/nkon-informer/nkon_monitor.py --no-stdout-log >> /root/nkon-informer/nkon_cron.log 2>&1
 
 # Кожну годину
-0 * * * * cd /root/nkon-informer && /root/nkon-informer/venv/bin/python /root/nkon-informer/nkon_monitor.py >> /root/nkon-informer/nkon_cron.log 2>&1
+0 * * * * cd /root/nkon-informer && /root/nkon-informer/venv/bin/python /root/nkon-informer/nkon_monitor.py --no-stdout-log >> /root/nkon-informer/nkon_cron.log 2>&1
 ```
 
 Збережіть: `Ctrl+O`, `Enter`, `Ctrl+X`
@@ -374,7 +380,10 @@ crontab -e
 # Список активних завдань
 crontab -l
 
-# Перегляд логів
+# Перегляд основного логу
+tail -f /root/nkon-informer/nkon_monitor.log
+
+# Перегляд аварійного cron логу (порожній при штатній роботі з --no-stdout-log)
 tail -f /root/nkon-informer/nkon_cron.log
 ```
 

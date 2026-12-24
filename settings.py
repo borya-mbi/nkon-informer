@@ -27,14 +27,17 @@ PROXY_HOST = os.getenv('PROXY_HOST', '')
 PROXY_PORT = os.getenv('PROXY_PORT', '')
 PROXY_USER = os.getenv('PROXY_USER', '')
 PROXY_PASS = os.getenv('PROXY_PASS', '')
-def _default_proxy_last_file() -> str:
+def _default_runtime_dir() -> str:
     if os.name == 'posix' and os.path.isdir('/dev/shm') and os.access('/dev/shm', os.W_OK):
-        return '/dev/shm/nkon_last_proxy.txt'
-    return 'last_proxy.txt'
+        return '/dev/shm/nkon-informer'
+    return '.'
 
+
+RUNTIME_DIR = os.getenv('RUNTIME_DIR', '').strip() or _default_runtime_dir()
+LOG_TO_STDOUT = os.getenv('LOG_TO_STDOUT', 'true').lower() == 'true'
 
 PROXY_LIST_FILE = os.getenv('PROXY_LIST_FILE', 'proxies.txt').strip()
-PROXY_LAST_FILE = os.getenv('PROXY_LAST_FILE', '').strip() or _default_proxy_last_file()
+PROXY_LAST_FILE = os.getenv('PROXY_LAST_FILE', '').strip() or os.path.join(RUNTIME_DIR, 'last_proxy.txt')
 PROXY_MAX_RETRIES = int(os.getenv('PROXY_MAX_RETRIES', 3))
 PROXY_CHECK_URL = os.getenv('PROXY_CHECK_URL', 'https://www.nkon.nl/robots.txt').strip()
 PROXY_CHECK_TIMEOUT = float(os.getenv('PROXY_CHECK_TIMEOUT', 8.0))

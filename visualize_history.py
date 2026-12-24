@@ -1,3 +1,4 @@
+import io
 import sqlite3
 import json
 import logging
@@ -587,7 +588,6 @@ class HistoryVisualizer:
         self.stock_window_days = settings.STOCK_GRAPH_WINDOW_DAYS if stock_window_days is None else int(stock_window_days)
         self.output_dir = "html_output"
         self._pending_uploads = {}
-        os.makedirs(self.output_dir, exist_ok=True)
 
     @staticmethod
     def _ensure_upload_table(conn: sqlite3.Connection) -> None:
@@ -861,9 +861,10 @@ alt="Web Analytics" referrerPolicy="no-referrer-when-downgrade"></a></div></nosc
         conn.close()
         return results
 
-    def generate_htmls(self, product_ids=None, now: datetime = None, only_changed: bool = False):
-        """Генерує локальні HTML файли. Якщо product_ids задано, бере тільки їх.
+    def generate_htmls(self, product_ids=None, now: datetime = None, only_changed: bool = False, in_memory: bool = False):
+        """Генерує HTML графіки (на диск або в пам'ять). Якщо product_ids задано, бере тільки їх.
         Якщо only_changed=True, пропускає товари, чий content_hash уже вивантажено.
+        Якщо in_memory=True, не створює директорію html_output/ і не записує файли на диск.
         """
         self._pending_uploads = {}
         uploaded_hashes = {}
@@ -878,6 +879,9 @@ alt="Web Analytics" referrerPolicy="no-referrer-when-downgrade"></a></div></nosc
         data = self.extract_data(product_ids=product_ids, now=now)
         generated_files = []
         skipped_count = 0
+
+        if not in_memory:
+            os.makedirs(self.output_dir, exist_ok=True)
 
         for p_id, p_data in data.items():
             if not p_data['price_history'] and not p_data['stock_history']:
@@ -909,12 +913,21 @@ alt="Web Analytics" referrerPolicy="no-referrer-when-downgrade"></a></div></nosc
 
             graph_id = p_data['graph_id']
             remote_name = f"graph_{graph_id}.html"
-            file_path = os.path.join(self.output_dir, remote_name)
-            with open(file_path, 'w', encoding='utf-8') as f:
-                f.write(html_content)
-
             self._pending_uploads[remote_name] = (p_id, graph_id, p_data['content_hash'])
-            generated_files.append((file_path, remote_name))
+
+            if in_memory:
+                generated_files.append({
+                    "remote_name": remote_name,
+                    "html_content": html_content,
+                    "product_id": p_id,
+                    "graph_id": graph_id,
+                    "content_hash": p_data['content_hash'],
+                })
+            else:
+                file_path = os.path.join(self.output_dir, remote_name)
+                with open(file_path, 'w', encoding='utf-8') as f:
+                    f.write(html_content)
+                generated_files.append((file_path, remote_name))
 
         if only_changed:
             logger.info(
@@ -992,24 +1005,42 @@ alt="Web Analytics" referrerPolicy="no-referrer-when-downgrade"></a></div></nosc
             conn = sqlite3.connect(self.db_path)
             self._ensure_upload_table(conn)
 
-            for local_path, remote_name in files:
-                logger.info(f"Uploading {remote_name}...")
-                sftp.put(local_path, remote_name)
-                uploaded_names.append(remote_name)
+            had_disk_files = False
+            for item in files:
+                if isinstance(item, dict):
+                    remote_name = item["remote_name"]
+                    html_content = item["html_content"]
+                    logger.info(f"Uploading {remote_name} (in-memory)...")
+                    sftp.putfo(io.BytesIO(html_content.encode('utf-8')), remote_name)
+                    uploaded_names.append(remote_name)
 
-                pending = self._pending_uploads.get(remote_name)
-                if pending:
-                    p_id, graph_id, content_hash = pending
-                    self._mark_uploaded(conn, p_id, graph_id, content_hash)
+                    pending = self._pending_uploads.get(remote_name)
+                    if pending:
+                        p_id, graph_id, content_hash = pending
+                        self._mark_uploaded(conn, p_id, graph_id, content_hash)
+                    elif "product_id" in item and "graph_id" in item and "content_hash" in item:
+                        self._mark_uploaded(conn, item["product_id"], item["graph_id"], item["content_hash"])
+                else:
+                    local_path, remote_name = item
+                    had_disk_files = True
+                    logger.info(f"Uploading {remote_name}...")
+                    sftp.put(local_path, remote_name)
+                    uploaded_names.append(remote_name)
 
-                try:
-                    if local_path.endswith('.html') and os.path.exists(local_path):
-                        os.remove(local_path)
-                except Exception as e:
-                    logger.warning(f"Не вдалося видалити тимчасовий файл {local_path}: {e}")
+                    pending = self._pending_uploads.get(remote_name)
+                    if pending:
+                        p_id, graph_id, content_hash = pending
+                        self._mark_uploaded(conn, p_id, graph_id, content_hash)
+
+                    try:
+                        if local_path.endswith('.html') and os.path.exists(local_path):
+                            os.remove(local_path)
+                    except Exception as e:
+                        logger.warning(f"Не вдалося видалити тимчасовий файл {local_path}: {e}")
 
             logger.info(f"✅ Успішно завантажено {len(uploaded_names)} графіків на сервер!")
-            logger.info("🧹 Локальні тимчасові файли очищено.")
+            if had_disk_files:
+                logger.info("🧹 Локальні тимчасові файли очищено.")
 
         except Exception as e:
             logger.error(f"❌ Помилка SFTP: {e}")
@@ -1038,12 +1069,12 @@ if __name__ == "__main__":
 
     visualizer = HistoryVisualizer()
     if args.local_only:
-        files = visualizer.generate_htmls(only_changed=False)
+        files = visualizer.generate_htmls(only_changed=False, in_memory=False)
         logger.info(f"Згенеровано {len(files)} HTML файлів.")
         logger.info("Режим --local-only: Файли залишені в директорії html_output/. Вивантаження на FTP пропущено.")
     else:
-        files = visualizer.generate_htmls(only_changed=not args.force)
-        logger.info(f"Згенеровано {len(files)} HTML файлів.")
+        files = visualizer.generate_htmls(only_changed=not args.force, in_memory=True)
+        logger.info(f"Згенеровано {len(files)} HTML графіків у пам'яті.")
         if files:
             visualizer.upload_to_sftp(files)
         else:

@@ -310,6 +310,9 @@ def write_last_proxy(last_proxy_file: str, display: str) -> None:
     if not last_proxy_file:
         return
     try:
+        parent = os.path.dirname(last_proxy_file)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         with open(last_proxy_file, "w", encoding="utf-8") as f:
             f.write(display.strip() + "\n")
     except Exception as exc:

@@ -91,9 +91,10 @@ echo "1) Щодня о 9:00"
 echo "2) Кожні 6 годин"
 echo "3) Тричі на день (9:00, 15:00, 21:00)"
 echo "4) Щогодини (7-21) - рекомендовано для Smart Heartbeat"
-echo "5) Власний розклад (введіть вручну)"
+echo "5) Кожні 15 хвилин (*/15 * * * *) - оперативний моніторинг"
+echo "6) Власний розклад (введіть вручну)"
 echo ""
-read -p "Ваш вибір (1-5): " choice >&2
+read -p "Ваш вибір (1-6): " choice >&2
 
 case $choice in
     1)
@@ -113,6 +114,10 @@ case $choice in
         DESCRIPTION="щогодини з 7:00 до 21:00 (рекомендовано)"
         ;;
     5)
+        CRON_SCHEDULE="*/15 * * * *"
+        DESCRIPTION="кожні 15 хвилин"
+        ;;
+    6)
         read -p "Введіть cron вираз (наприклад, '0 9 * * *'): " CRON_SCHEDULE >&2
         DESCRIPTION="власний розклад: $CRON_SCHEDULE" >&2
         ;;
@@ -127,8 +132,8 @@ echo "Обраний розклад: $DESCRIPTION"
 echo "Cron вираз: $CRON_SCHEDULE"
 echo ""
 
-# Створення cron job
-CRON_COMMAND="$CRON_SCHEDULE cd $SCRIPT_DIR && $PYTHON_PATH $PYTHON_SCRIPT >> $LOG_FILE 2>&1"
+# Створення cron job (--no-stdout-log уникає дублювання INFO-логів у nkon_cron.log; туди потрапляють лише критичні помилки stderr)
+CRON_COMMAND="$CRON_SCHEDULE cd $SCRIPT_DIR && $PYTHON_PATH $PYTHON_SCRIPT --no-stdout-log >> $LOG_FILE 2>&1"
 
 # Перевірка чи такий job вже існує
 if crontab -l 2>/dev/null | grep -q "$PYTHON_SCRIPT"; then
@@ -160,7 +165,8 @@ echo "Перегляд активних завдань:"
 echo "  crontab -l"
 echo ""
 echo "Перегляд логів:"
-echo "  tail -f $LOG_FILE"
+echo "  tail -f $SCRIPT_DIR/nkon_monitor.log   # основний лог (з авто-ротацією)"
+echo "  tail -f $LOG_FILE                      # лише аварійні stderr/traceback"
 echo ""
 echo "Видалення cron job:"
 echo "  crontab -e  # видаліть відповідний рядок"

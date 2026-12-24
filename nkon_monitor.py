@@ -46,15 +46,24 @@ handler = RotatingFileHandler(
     backupCount=5,
     encoding='utf-8'
 )
+_initial_handlers = [handler]
+if getattr(settings, 'LOG_TO_STDOUT', True):
+    _initial_handlers.append(logging.StreamHandler())
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        handler,
-        logging.StreamHandler()
-    ]
+    handlers=_initial_handlers,
+    force=True
 )
 logger = logging.getLogger(__name__)
+
+
+def disable_stdout_logging() -> None:
+    """Видаляє StreamHandler (stdout/stderr) із root-логера, залишаючи FileHandler."""
+    root_logger = logging.getLogger()
+    for h in list(root_logger.handlers):
+        if isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler):
+            root_logger.removeHandler(h)
 
 
 class NkonMonitor:
@@ -142,6 +151,27 @@ class NkonMonitor:
         except Exception as e:
             logger.error(f"❌ Помилка при збереженні історії в БД: {e}", exc_info=True)
 
+    @staticmethod
+    def _runtime_path(filename: str, ensure_dir: bool = False) -> str:
+        """Повертає шлях до ефемерного runtime-файлу всередині settings.RUNTIME_DIR."""
+        runtime_dir = getattr(settings, 'RUNTIME_DIR', '.') or '.'
+        if ensure_dir:
+            os.makedirs(runtime_dir, exist_ok=True)
+        return os.path.join(runtime_dir, filename)
+
+    @staticmethod
+    def _normalize_state_for_compare(state_dict: Dict) -> Dict:
+        """Повертає копію State v2 без product['timestamp'] для порівняння на зміни."""
+        if not isinstance(state_dict, dict):
+            return state_dict
+        normalized = copy.deepcopy(state_dict)
+        products = normalized.get('products')
+        if isinstance(products, dict):
+            for prod in products.values():
+                if isinstance(prod, dict):
+                    prod.pop('timestamp', None)
+        return normalized
+
     def _load_state(self) -> Dict:
         """Завантаження попереднього стану (для відстеження змін)"""
         if os.path.exists(self.state_file):
@@ -153,10 +183,19 @@ class NkonMonitor:
         return {}
     
     def _save_state(self, items: Dict):
-        """Збереження поточного стану з бекапом попереднього"""
+        """Збереження поточного стану з бекапом попереднього (пропускає запис, якщо стан не змінився)."""
         try:
-            # Ротація: зберігаємо попередній файл як .previous.json
             if os.path.exists(self.state_file):
+                try:
+                    with open(self.state_file, 'r', encoding='utf-8') as f:
+                        existing_state = json.load(f)
+                    if self._normalize_state_for_compare(existing_state) == self._normalize_state_for_compare(items):
+                        logger.info("💾 State без змін — запис на диск пропущено")
+                        return
+                except Exception:
+                    pass
+
+                # Ротація: зберігаємо попередній файл як .previous.json
                 backup_file = self.state_file.replace('.json', '.previous.json')
                 shutil.copy2(self.state_file, backup_file)
                 # logger.debug(f"Створено бекап стейту: {backup_file}")
@@ -984,7 +1023,7 @@ class NkonMonitor:
         admins = self._admin_chat_ids()
         if not admins:
             logger.warning("ADMIN_CHAT_ID не задано: попередження про збій нікому не піде, лише в лог")
-        flag = 'last_alert.txt'
+        flag = self._runtime_path('last_alert.txt')
         if not dry_run and admins:
             if not (os.path.exists(flag) and time.time() - os.path.getmtime(flag) < 3 * 3600):
                 try:
@@ -994,6 +1033,7 @@ class NkonMonitor:
                         parse_mode=None,
                     )
                     if sent:
+                        flag = self._runtime_path('last_alert.txt', ensure_dir=True)
                         with open(flag, 'w', encoding='utf-8') as f:
                             f.write(datetime.now().isoformat())
                     else:
@@ -1014,7 +1054,7 @@ class NkonMonitor:
             )
             return False
 
-        counter_file = 'empty_runs.txt'
+        counter_file = self._runtime_path('empty_runs.txt')
         prev_n_items = len(self.previous_state)
         sudden_drop = prev_n_items >= 5 and len(products) < prev_n_items * 0.3
         if (not products and prev_n_items >= 3) or sudden_drop:
@@ -1024,6 +1064,7 @@ class NkonMonitor:
                 prev_n = 0
             n = prev_n + 1
             if not dry_run:
+                counter_file = self._runtime_path('empty_runs.txt', ensure_dir=True)
                 with open(counter_file, 'w', encoding='utf-8') as f:
                     f.write(str(n))
             if n < 3:
@@ -1567,7 +1608,7 @@ class NkonMonitor:
                     try:
                         logger.info("Генерація та вивантаження графіків історії...")
                         visualizer = HistoryVisualizer()
-                        files = visualizer.generate_htmls(only_changed=True)
+                        files = visualizer.generate_htmls(only_changed=True, in_memory=True)
                         if files:
                             visualizer.upload_to_sftp(files)
                         else:
@@ -1716,8 +1757,13 @@ def main():
                         help='Примусово переякорити статусні повідомлення "Без змін" у кінець чату (видалити старе і надіслати нове)')
     parser.add_argument('--check-proxies', action='store_true',
                         help='Перевірити синтаксис і працездатність усіх активних проксі з PROXY_LIST_FILE без зміни state.json')
+    parser.add_argument('--no-stdout-log', action='store_true',
+                        help='Вимкнути дублювання INFO-логів у stdout (писати лише в nkon_monitor.log)')
     
     args = parser.parse_args()
+
+    if args.no_stdout_log or not getattr(settings, 'LOG_TO_STDOUT', True):
+        disable_stdout_logging()
 
     if args.check_proxies:
         proxy_file = getattr(settings, 'PROXY_LIST_FILE', 'proxies.txt')
