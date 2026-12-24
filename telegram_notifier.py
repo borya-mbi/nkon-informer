@@ -43,18 +43,18 @@ class TelegramNotifier:
         if isinstance(warning, str):
             safe = warning.replace('*', '').replace('_', ' ').replace('`', '').replace('[', '(').replace(']', ')').strip()
             if safe and safe.lower() not in ('є недоліки', 'warning', 'defect', 'підтвердження', 'confirmation') and len(safe) <= 25:
-                return f" ⚠️Є недоліки: {safe.lower()}"
+                return f" ⚠️Є недоліки: {html.escape(safe.lower())}"
         return " ⚠️Є недоліки"
 
     def _format_stock_display(self, item: Dict, show_diffs: bool = True, msg_key: str = None, stock_cumulative_diffs: Dict = None) -> str:
-        """Формує рядок залишку (жирними лише цифри кількості)."""
+        """Формує рядок залишку (жирними лише цифри кількості, HTML)."""
         if item.get('real_stock') is None:
             return ""
             
         current = item['real_stock']
         
         if not show_diffs or not msg_key or not stock_cumulative_diffs:
-            return f"*{current}* шт"
+            return f"<b>{current}</b> шт"
         
         key = f"{item['link']}_{item.get('capacity', '0')}"
         rec_diffs = stock_cumulative_diffs.get(msg_key, {})
@@ -67,21 +67,22 @@ class TelegramNotifier:
             diff_str = ""
             if dec != 0: diff_str += str(dec)
             if inc != 0: diff_str += f"+{inc}"
-            return f"*{current}*({diff_str}) шт"
+            return f"<b>{current}</b>({diff_str}) шт"
             
-        return f"*{current}* шт"
+        return f"<b>{current}</b> шт"
 
     def format_telegram_message(self, changes: Dict, include_unchanged: bool = True, is_update: bool = False, 
                                show_stock_diffs: bool = False, unchanged_header: str = "Без змін", 
                                msg_key: str = None, header_link: str = None, footer_links: list = None,
                                stock_cumulative_diffs: Dict = None) -> Optional[str]:
         """
-        Форматування повідомлення для Telegram
+        Форматування повідомлення для Telegram (HTML).
         """
         if header_link:
-            msg = f"[🔋 NKON LiFePO4 Monitor]({header_link})\n\n"
+            esc_header_url = html.escape(header_link, quote=True)
+            msg = f'<a href="{esc_header_url}">🔋 NKON LiFePO4 Monitor</a>\n\n'
         else:
-            msg = f"🔋 *NKON LiFePO4 Monitor*\n\n"
+            msg = '🔋 <b>NKON LiFePO4 Monitor</b>\n\n'
         
         has_changes = False
         threshold = self.config.get('price_alert_threshold', 5)
@@ -92,21 +93,23 @@ class TelegramNotifier:
             emoji = "🅰️" if "Grade A" in grade_str else "🅱️" if "Grade B" in grade_str else "❓"
             if "-" in grade_str:
                 emoji += "➖"
-            return f"{emoji} {grade_str} | "
+            return f"{emoji} {html.escape(grade_str)} | "
 
         def get_graph_link(item: Dict) -> str:
             if settings.VISUALIZATION_BASE_URL:
                 p_key = f"{item['link']}_{item.get('capacity', '0')}"
                 graph_id = hashlib.md5(p_key.encode()).hexdigest()[:8]
                 graph_url = f"{settings.VISUALIZATION_BASE_URL.rstrip('/')}/graph_{graph_id}.html"
-                return f" [📈Stat]({graph_url})"
+                esc_graph_url = html.escape(graph_url, quote=True)
+                return f' <a href="{esc_graph_url}">📈Stat</a>'
             return ""
 
         def format_line(item, prefix_emoji="", show_status=False):
             grade = extract_grade(item['name'])
-            short_name = shorten_name(item['name'])
-            price = item.get('price', 'N/A')
+            short_name = html.escape(shorten_name(item['name']))
+            price = html.escape(str(item.get('price', 'N/A')))
             grade_msg = get_grade_display(grade)
+            esc_url = html.escape(item['link'], quote=True)
             
             stock_msg = self._format_stock_display(item, show_diffs=show_stock_diffs, msg_key=msg_key, stock_cumulative_diffs=stock_cumulative_diffs)
             
@@ -115,35 +118,36 @@ class TelegramNotifier:
             
             stock_suffix = f": {stock_msg}" if stock_msg else ""
             if item.get('stock_status') == 'preorder':
-                status_ico = f" [📦Pre]({item['link']})"
+                status_ico = f' <a href="{esc_url}">📦Pre</a>'
                 if item.get('delivery_date'):
-                    delivery_msg = f"\n  [{self.LINE_PREFIX} {item['delivery_date']}]({item['link']}){stock_suffix}"
+                    esc_date = html.escape(str(item['delivery_date']))
+                    delivery_msg = f'\n  <a href="{esc_url}">{self.LINE_PREFIX} {esc_date}{stock_suffix}</a>'
                 elif stock_msg:
-                    status_ico += f": {stock_msg}"
+                    status_ico = f' <a href="{esc_url}">📦Pre: {stock_msg}</a>'
             elif item.get('stock_status') == 'in_stock':
-                status_ico = f" [✅In]({item['link']})"
-                delivery_msg = f"\n  [{self.LINE_PREFIX} В\u00a0наявності]({item['link']}){stock_suffix}"
+                status_ico = f' <a href="{esc_url}">✅In</a>'
+                delivery_msg = f'\n  <a href="{esc_url}">{self.LINE_PREFIX} В\u00a0наявності{stock_suffix}</a>'
             elif item.get('stock_status') == 'out_of_stock':
-                status_ico = f" ❌Out{stock_suffix}"
+                status_ico = f' ❌Out{stock_suffix}'
                 
-            link_text = f"[{item['capacity']}Ah]({item['link']})"
+            link_text = f'<a href="{esc_url}">{html.escape(str(item["capacity"]))}Ah</a>'
             warning_msg = self._format_warning_display(item)
             graph_icon = get_graph_link(item)
             return f"{prefix_emoji} {link_text} {grade_msg}{short_name} | {price}{status_ico}{delivery_msg}{warning_msg}{graph_icon}"
 
         if changes.get('new'):
             has_changes = True
-            msg += f"✨ *Нові товари ({len(changes['new'])}):*\n"
+            msg += f"✨ <b>Нові товари ({len(changes['new'])}):</b>\n"
             for item in changes['new']:
                 msg += format_line(item, "•") + "\n"
             msg += "\n"
         
         if changes.get('price_changes'):
             has_changes = True
-            msg += f"💰 *Зміни цін ({len(changes['price_changes'])}):*\n"
+            msg += f"💰 <b>Зміни цін ({len(changes['price_changes'])}):</b>\n"
             for item in changes['price_changes']:
-                old_price = item.get('old_price', 'N/A')
-                new_price = item.get('new_price', 'N/A')
+                old_price = html.escape(str(item.get('old_price', 'N/A')))
+                new_price = html.escape(str(item.get('new_price', 'N/A')))
                 change_str = f"{old_price} → {new_price}"
                 old_val = item.get('old_price_value')
                 new_val = item.get('new_price_value')
@@ -160,19 +164,20 @@ class TelegramNotifier:
                 
                 grade = extract_grade(item['name'])
                 grade_msg = get_grade_display(grade)
-                short_name = shorten_name(item['name'])
-                link_text = f"[{item['capacity']}Ah]({item['link']})"
+                short_name = html.escape(shorten_name(item['name']))
+                esc_url = html.escape(item['link'], quote=True)
+                link_text = f'<a href="{esc_url}">{html.escape(str(item["capacity"]))}Ah</a>'
                 graph_icon = get_graph_link(item)
                 msg += f"• {link_text} {grade_msg}{short_name} | {change_str}{graph_icon}\n"
             msg += "\n"
         
         if changes.get('status_changes'):
             has_changes = True
-            msg += f"📦 *Зміни статусу({len(changes['status_changes'])}):*\n"
+            msg += f"📦 <b>Зміни статусу({len(changes['status_changes'])}):</b>\n"
             for item in changes['status_changes']:
                 new_status = item.get('new_status')
                 old_status = item.get('old_status')
-                price = item.get('price', 'N/A')
+                price = html.escape(str(item.get('price', 'N/A')))
                 status_map = {'preorder': 'Pre', 'in_stock': 'In', 'out_of_stock': 'Out'}
                 status_emoji = "✅" if new_status == 'in_stock' else "📦"
                 old_str = status_map.get(old_status, 'Out')
@@ -184,26 +189,31 @@ class TelegramNotifier:
                 old_date = item.get('old_date')
                 new_date = item.get('new_date')
                 if new_date:
+                    esc_new_date = html.escape(str(new_date))
                     if old_date and old_date != new_date:
-                        date_msg = f"\n  {self.LINE_PREFIX} {old_date} → {new_date}"
+                        esc_old_date = html.escape(str(old_date))
+                        date_msg = f"\n  {self.LINE_PREFIX} {esc_old_date} → {esc_new_date}"
                     else:
-                        date_msg = f"\n  {self.LINE_PREFIX} {new_date}"
+                        date_msg = f"\n  {self.LINE_PREFIX} {esc_new_date}"
                 
                 grade_raw = extract_grade(item['name'])
                 grade_msg = get_grade_display(grade_raw)
-                short_name = shorten_name(item['name'])
-                link_text = f"[{item['capacity']}Ah]({item['link']})"
+                short_name = html.escape(shorten_name(item['name']))
+                esc_url = html.escape(item['link'], quote=True)
+                link_text = f'<a href="{esc_url}">{html.escape(str(item["capacity"]))}Ah</a>'
                 graph_icon = get_graph_link(item)
                 msg += f"• {status_emoji} {link_text} {grade_msg}{short_name}{status_info}{date_msg} | {price}{graph_icon}\n"
             msg += "\n"
         
         if changes.get('removed'):
             has_changes = True
-            msg += f"❌ *Видалені ({len(changes['removed'])}):*\n"
+            msg += f"❌ <b>Видалені ({len(changes['removed'])}):</b>\n"
             for item in changes['removed']:
-                link_text = f"[{item['capacity']}Ah]({item['link']})"
+                esc_url = html.escape(item['link'], quote=True)
+                link_text = f'<a href="{esc_url}">{html.escape(str(item["capacity"]))}Ah</a>'
+                short_name = html.escape(shorten_name(item['name']))
                 graph_icon = get_graph_link(item)
-                msg += f"• {link_text} {shorten_name(item['name'])}{graph_icon}\n"
+                msg += f"• {link_text} {short_name}{graph_icon}\n"
             msg += "\n"
             
         if not has_changes and not include_unchanged:
@@ -218,7 +228,8 @@ class TelegramNotifier:
             current = changes.get('current', [])
             unchanged = [p for p in current if p['link'] not in changed_links]
             if unchanged:
-                msg += f"📋 *{unchanged_header} ({len(unchanged)}):*\n"
+                esc_header = html.escape(str(unchanged_header))
+                msg += f"📋 <b>{esc_header} ({len(unchanged)}):</b>\n"
                 for item in unchanged:
                     msg += format_line(item, "•") + "\n"
         
@@ -227,7 +238,10 @@ class TelegramNotifier:
         msg += f"\n\n{status_emoji} {datetime.now().strftime('%d.%m.%Y %H:%M:%S')}"
         
         if footer_links:
-            links_list = [f"[{link.get('name', 'Чат')}]({link['url']})" for link in footer_links if link.get('url')]
+            links_list = [
+                f'<a href="{html.escape(link["url"], quote=True)}">{html.escape(link.get("name", "Чат"))}</a>'
+                for link in footer_links if link.get('url')
+            ]
             if links_list:
                 msg += f"\n\n💬 Обговорення: " + " | ".join(links_list)
         return msg
@@ -256,7 +270,7 @@ class TelegramNotifier:
 
     def send_telegram_message(self, text: str, chat_ids: Set[str] = None, thread_id: int = None, 
                               dry_run: bool = False, disable_notification: bool = False,
-                              parse_mode: Optional[str] = "Markdown",
+                              parse_mode: Optional[str] = "HTML",
                               ignore_quiet_hours: bool = False) -> Dict[str, int]:
         """Відправлення повідомлення в Telegram групі отримувачів"""
         sent_messages = {}
@@ -318,7 +332,8 @@ class TelegramNotifier:
         
         return sent_messages
 
-    def edit_telegram_message(self, chat_id: str, message_id: int, text: str) -> bool:
+    def edit_telegram_message(self, chat_id: str, message_id: int, text: str,
+                              parse_mode: Optional[str] = "HTML") -> bool:
         """Редагування повідомлення в Telegram"""
         bot_token = self.config.get('telegram_bot_token')
         if not bot_token: return False
@@ -333,9 +348,10 @@ class TelegramNotifier:
             "chat_id": target_chat,
             "message_id": message_id,
             "text": text,
-            "parse_mode": "Markdown",
             "disable_web_page_preview": True
         }
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
         try:
             response = self.session.post(url, json=payload, timeout=15)
             result = response.json()

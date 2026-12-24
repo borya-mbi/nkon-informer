@@ -5,6 +5,7 @@ NKON LiFePO4 Battery Monitor
 Моніторинг батарей LiFePO4 ємністю >=200Ah на nkon.nl з відправкою сповіщень в Telegram
 """
 
+import html as html_lib
 import json
 import logging
 import os
@@ -1777,13 +1778,13 @@ class NkonMonitor:
                         msg_upd = self.telegram.format_telegram_message(rec_changes, include_unchanged=True, is_update=True, show_stock_diffs=True, msg_key=msg_key, header_link=header_link, footer_links=footer_links, stock_cumulative_diffs=self.stock_cumulative_diffs)
                         if not msg_upd:
                             if header_link:
-                                msg_upd = f"[🔋 NKON Monitor]({header_link})\n\n📋 Без змін\n\n🕒 {datetime.now().strftime('%d.%m.%Y %H:%M:%S')}"
+                                msg_upd = f'<a href="{html_lib.escape(header_link, quote=True)}">🔋 NKON Monitor</a>\n\n📋 Без змін\n\n🕒 {datetime.now().strftime("%d.%m.%Y %H:%M:%S")}'
                             else:
-                                msg_upd = f"🔋 *NKON Monitor*\n\n📋 Без змін\n\n🕒 {datetime.now().strftime('%d.%m.%Y %H:%M:%S')}"
+                                msg_upd = f'🔋 <b>NKON Monitor</b>\n\n📋 Без змін\n\n🕒 {datetime.now().strftime("%d.%m.%Y %H:%M:%S")}'
                             
                             if footer_links:
                                 links_list = [
-                                    f"[{link.get('name', 'Чат')}]({link['url']})"
+                                    f'<a href="{html_lib.escape(link["url"], quote=True)}">{html_lib.escape(link.get("name", "Чат"))}</a>'
                                     for link in footer_links if link.get('url')
                                 ]
                                 if links_list:
