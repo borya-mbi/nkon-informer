@@ -17,6 +17,7 @@ HANDOFF.md
 
 # Логи та тимчасові файли роботи
 *.log
+*.log.*
 debug/
 empty_runs.txt
 last_alert.txt

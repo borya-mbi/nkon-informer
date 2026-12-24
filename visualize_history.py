@@ -482,7 +482,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             beginAtZero: true,
                             grid: { color: 'rgba(255,255,255,0.05)' },
                             ticks: {
-                                callback: function(value) { return fmtNum(value); }
+                                precision: 0,
+                                callback: function(value) {
+                                    return Number.isInteger(value) ? fmtNum(value) : '';
+                                }
                             }
                         }
                     },

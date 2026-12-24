@@ -43,20 +43,18 @@ class TelegramNotifier:
         if isinstance(warning, str):
             safe = warning.replace('*', '').replace('_', ' ').replace('`', '').replace('[', '(').replace(']', ')').strip()
             if safe and safe.lower() not in ('є недоліки', 'warning', 'defect', 'підтвердження', 'confirmation') and len(safe) <= 25:
-                return f" ⚠️ є недоліки ({safe.lower()})"
-        return " ⚠️ є недоліки"
+                return f" ⚠️Є недоліки: {safe.lower()}"
+        return " ⚠️Є недоліки"
 
     def _format_stock_display(self, item: Dict, show_diffs: bool = True, msg_key: str = None, stock_cumulative_diffs: Dict = None) -> str:
-        """Формує рядок залишку."""
+        """Формує рядок залишку (жирними лише цифри кількості)."""
         if item.get('real_stock') is None:
-            if item.get('stock_status') == 'in_stock':
-                return " `[В\u00a0наявності]`"
             return ""
             
         current = item['real_stock']
         
         if not show_diffs or not msg_key or not stock_cumulative_diffs:
-            return f" `[{current} шт]`"
+            return f"*{current}* шт"
         
         key = f"{item['link']}_{item.get('capacity', '0')}"
         rec_diffs = stock_cumulative_diffs.get(msg_key, {})
@@ -69,9 +67,9 @@ class TelegramNotifier:
             diff_str = ""
             if dec != 0: diff_str += str(dec)
             if inc != 0: diff_str += f"+{inc}"
-            return f" `[{current}({diff_str}) шт]`"
+            return f"*{current}*({diff_str}) шт"
             
-        return f" `[{current} шт]`"
+        return f"*{current}* шт"
 
     def format_telegram_message(self, changes: Dict, include_unchanged: bool = True, is_update: bool = False, 
                                show_stock_diffs: bool = False, unchanged_header: str = "Без змін", 
@@ -115,20 +113,18 @@ class TelegramNotifier:
             status_ico = ""
             delivery_msg = ""
             
+            stock_suffix = f": {stock_msg}" if stock_msg else ""
             if item.get('stock_status') == 'preorder':
                 status_ico = f" [📦Pre]({item['link']})"
                 if item.get('delivery_date'):
-                    delivery_msg = f"\n  [{self.LINE_PREFIX} {item['delivery_date']}]({item['link']}){stock_msg}"
-                else:
-                    status_ico += stock_msg
+                    delivery_msg = f"\n  [{self.LINE_PREFIX} {item['delivery_date']}]({item['link']}){stock_suffix}"
+                elif stock_msg:
+                    status_ico += f": {stock_msg}"
             elif item.get('stock_status') == 'in_stock':
                 status_ico = f" [✅In]({item['link']})"
-                if stock_msg:
-                    delivery_msg = f"\n  [{self.LINE_PREFIX} В\u00a0наявності]({item['link']}){stock_msg}"
-                else:
-                    status_ico += stock_msg
+                delivery_msg = f"\n  [{self.LINE_PREFIX} В\u00a0наявності]({item['link']}){stock_suffix}"
             elif item.get('stock_status') == 'out_of_stock':
-                status_ico = f" ❌Out{stock_msg}"
+                status_ico = f" ❌Out{stock_suffix}"
                 
             link_text = f"[{item['capacity']}Ah]({item['link']})"
             warning_msg = self._format_warning_display(item)
