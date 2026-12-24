@@ -35,6 +35,17 @@ class TelegramNotifier:
         else: # В межах однієї доби
             return start <= now.hour < end
 
+    def _format_warning_display(self, item: Dict) -> str:
+        """Формує компактну позначку про виявлені недоліки/застереження товару."""
+        warning = item.get('condition_warning')
+        if not warning:
+            return ""
+        if isinstance(warning, str):
+            safe = warning.replace('*', '').replace('_', ' ').replace('`', '').replace('[', '(').replace(']', ')').strip()
+            if safe and safe.lower() not in ('є недоліки', 'warning', 'defect', 'підтвердження', 'confirmation') and len(safe) <= 25:
+                return f" ⚠️ є недоліки ({safe.lower()})"
+        return " ⚠️ є недоліки"
+
     def _format_stock_display(self, item: Dict, show_diffs: bool = True, msg_key: str = None, stock_cumulative_diffs: Dict = None) -> str:
         """Формує рядок залишку."""
         if item.get('real_stock') is None:
@@ -120,8 +131,9 @@ class TelegramNotifier:
                 status_ico = f" ❌Out{stock_msg}"
                 
             link_text = f"[{item['capacity']}Ah]({item['link']})"
+            warning_msg = self._format_warning_display(item)
             graph_icon = get_graph_link(item)
-            return f"{prefix_emoji} {link_text} {grade_msg}{short_name} | {price}{status_ico}{delivery_msg}{graph_icon}"
+            return f"{prefix_emoji} {link_text} {grade_msg}{short_name} | {price}{status_ico}{delivery_msg}{warning_msg}{graph_icon}"
 
         if changes.get('new'):
             has_changes = True

@@ -518,9 +518,137 @@ class NkonMonitor:
         except ValueError:
             return False
 
+    CONDITION_DEFECT_KEYWORDS = (
+        # UA
+        'пошкодж', 'дефект', 'зірвав', 'зірван', 'подряп', "вм'ят", 'вмят',
+        'недолік', 'косметич', 'роздут', 'потерт', 'тріщин', 'злама', 'скол',
+        'без гарант', 'б/в', 'уцінк',
+        # EN
+        'damage', 'defect', 'torn', 'scratch', 'dent', 'cosmetic', 'swollen',
+        'blemish', 'crack', 'broken', 'chipped', 'no warranty', 'used cell',
+        'second hand', 'wrinkl',
+    )
+    CONDITION_NORMAL_OPTION_KEYWORDS = (
+        'busbar', 'шини', 'шин', 'клеми', 'terminal', 'stud', 'штир',
+        'зварюван', 'weld', 'solder tag', 'гайк', 'nut', 'bolt',
+    )
+    CONDITION_ACK_PHRASES = (
+        'так, я бачу', 'я розумію', 'я погоджуюсь', 'я приймаю',
+        'yes, i see', 'i understand', 'i acknowledge', 'i accept', 'i agree',
+    )
+
     @staticmethod
-    def _pick_required_form_options(form) -> Dict[str, str]:
-        """Підбирає значення для обов'язкових <select> у формі додавання в кошик."""
+    def _is_required_input(inp, form=None) -> bool:
+        """Визначає, чи є checkbox/radio поле обов'язковим у формі Magento."""
+        if inp.has_attr('required'):
+            return True
+        classes = inp.get('class') or []
+        if isinstance(classes, str):
+            classes = classes.split()
+        for cls in classes:
+            if cls in ('required', 'required-entry') or cls.startswith('validate-one-required'):
+                return True
+        if 'required' in (inp.get('data-validate') or '').lower():
+            return True
+        parent = inp.parent
+        while parent is not None and parent is not form:
+            if parent.name == 'div':
+                p_classes = parent.get('class') or []
+                if isinstance(p_classes, str):
+                    p_classes = p_classes.split()
+                if 'field' in p_classes and 'required' in p_classes:
+                    return True
+            parent = parent.parent
+        return False
+
+    @staticmethod
+    def _input_price_value(inp) -> float:
+        """Повертає числову доплату опції з атрибуту price (0.0 якщо немає або некоректно)."""
+        raw = (inp.get('price') or '').strip()
+        if not raw:
+            return 0.0
+        try:
+            return float(raw.replace(',', '.'))
+        except ValueError:
+            return 0.0
+
+    @classmethod
+    def _extract_product_condition_warning(cls, html: Optional[str]) -> Optional[str]:
+        """Виявляє обов'язкові застереження про пошкодження/недоліки товару зі сторінки товару."""
+        if not html:
+            return None
+        soup = BeautifulSoup(html, 'html.parser')
+        root = soup.find(id='product-options-wrapper')
+        if root is None:
+            form = soup.find('form', id='product_addtocart_form') or soup.find(
+                'form', action=lambda a: a and 'checkout/cart/add' in a
+            )
+            root = form.find(id='product-options-wrapper') if form else None
+        if root is None:
+            return None
+
+        for field in root.find_all('div', class_='field'):
+            f_classes = field.get('class') or []
+            if isinstance(f_classes, str):
+                f_classes = f_classes.split()
+            if 'required' not in f_classes or 'choice' in f_classes:
+                continue
+
+            label_el = field.find('label', class_='label')
+            field_title = ' '.join(label_el.get_text(' ', strip=True).split()) if label_el else ''
+            field_title = field_title.replace('*', '').strip()
+
+            control = field.find('div', class_='control') or field
+            opt_texts: List[str] = []
+            checkbox_inputs = []
+            for inp in control.find_all('input'):
+                itype = (inp.get('type') or '').lower()
+                if itype not in ('checkbox', 'radio'):
+                    continue
+                if itype == 'checkbox':
+                    checkbox_inputs.append(inp)
+                inp_id = inp.get('id')
+                lbl = control.find('label', attrs={'for': inp_id}) if inp_id else None
+                if lbl is None:
+                    lbl = inp.find_parent('label')
+                if lbl is not None:
+                    txt = ' '.join(lbl.get_text(' ', strip=True).split())
+                    if txt:
+                        opt_texts.append(txt)
+            for sel in control.find_all('select'):
+                for opt in sel.find_all('option'):
+                    txt = ' '.join(opt.get_text(' ', strip=True).split())
+                    if txt:
+                        opt_texts.append(txt)
+
+            combined = f"{field_title} {' '.join(opt_texts)}".lower()
+            matched = any(kw in combined for kw in cls.CONDITION_DEFECT_KEYWORDS)
+
+            if not matched and len(checkbox_inputs) == 1:
+                if (
+                    cls._is_required_input(checkbox_inputs[0], form=root)
+                    and not any(kw in combined for kw in cls.CONDITION_NORMAL_OPTION_KEYWORDS)
+                    and any(ph in combined for ph in cls.CONDITION_ACK_PHRASES)
+                ):
+                    matched = True
+
+            if matched:
+                cleaned_title = (
+                    field_title.replace('*', '')
+                    .replace('_', ' ')
+                    .replace('`', '')
+                    .replace('[', '')
+                    .replace(']', '')
+                    .strip()
+                )
+                if cleaned_title and len(cleaned_title) <= 25:
+                    return cleaned_title.lower()
+                return 'є недоліки'
+        return None
+
+    @classmethod
+    def _pick_required_form_options(cls, form) -> Dict[str, str]:
+        """Підбирає значення для обов'язкових <select>, checkbox та radio у формі додавання в кошик."""
         extra: Dict[str, str] = {}
         priority_keywords = ('busbar', 'шини', 'шин', 'так', 'yes')
         negative_patterns = (r'\bні\b', r'\bбез\b', r'\bno\b', r'\bnone\b', r'не потрібні')
@@ -542,6 +670,48 @@ class NkonMonitor:
             if chosen is None:
                 chosen = options[0].get('value')
             extra[name] = chosen
+
+        # Обов'язкові checkbox / radio (групуємо за name у порядку DOM)
+        required_groups: Dict[str, List] = {}
+        for inp in form.find_all('input'):
+            itype = (inp.get('type') or '').lower()
+            if itype not in ('checkbox', 'radio'):
+                continue
+            if inp.has_attr('disabled'):
+                continue
+            name = inp.get('name')
+            val = inp.get('value')
+            if not name or val is None or not str(val).strip():
+                continue
+            if not cls._is_required_input(inp, form=form):
+                continue
+            required_groups.setdefault(name, []).append(inp)
+
+        for name, inputs in required_groups.items():
+            checked = next((i for i in inputs if i.has_attr('checked')), None)
+            if checked is not None:
+                extra[name] = checked.get('value', '')
+                continue
+            if len(inputs) == 1:
+                extra[name] = inputs[0].get('value', '')
+                continue
+
+            # Для групи з кількох варіантів віддаємо перевагу безкоштовним (price == 0)
+            free_inputs = [i for i in inputs if cls._input_price_value(i) <= 0]
+            candidates = free_inputs if free_inputs else inputs
+            chosen_inp = None
+            for inp in candidates:
+                inp_id = inp.get('id')
+                lbl = form.find('label', attrs={'for': inp_id}) if inp_id else None
+                if lbl is None:
+                    lbl = inp.find_parent('label')
+                txt = ' '.join(lbl.get_text(' ', strip=True).split()).lower() if lbl else ''
+                if txt and any(kw in txt for kw in priority_keywords) and not any(re.search(p, txt) for p in negative_patterns):
+                    chosen_inp = inp
+                    break
+            if chosen_inp is None:
+                chosen_inp = candidates[0]
+            extra[name] = chosen_inp.get('value', '')
         return extra
 
     def _get_http_cart_session(self):
@@ -576,12 +746,15 @@ class NkonMonitor:
 
     def _fetch_real_stock(self, url: str, prev_stock: Optional[int] = None,
                           product_html: Optional[str] = None,
-                          stock_status: Optional[str] = None) -> Optional[int]:
+                          stock_status: Optional[str] = None,
+                          prefer_small_probe: bool = False) -> Optional[int]:
         """
         Отримання реального залишку по HTTP через кошик NKON (curl_cffi, без Chrome):
         1) Додає 1 шт. у кошик.
         2) Для in_stock із відомим prev_stock спершу перевіряє prev_stock і prev_stock+1
            (незмінний залишок підтверджується точно за 2 запити), а при зміні розширює вікно.
+           Якщо prefer_small_probe=True (товар із недоліками/застереженням без великого prev_stock),
+           крокує від малого вгору: (1 ->) 5 -> 10 -> 100 -> 1000 -> upper_probe.
            Для preorder / холодного старту пробує випадкове велике число (25000..35000).
         3) При потребі дотискає діапазон точним HTTP бінарним пошуком ((high - low) > 1).
         4) Очищає кошик (qty=0) у finally.
@@ -657,6 +830,18 @@ class NkonMonitor:
                 logger.warning("  └── Товару немає в кошику або його рядок не вдалося розпізнати")
                 return None
 
+            # Перевіряємо початковий рядок (qty=1): якщо вже є точна помилка залишку або 1 підтверджено
+            row_html_init = ''.join(str(blk) for _, blk in our_rows if blk is not None)
+            init_exact, init_errs = self._extract_cart_stock_from_html(row_html_init)
+            if init_exact is not None:
+                logger.info(f"  ✅ Знайдено точний залишок (кошик): {init_exact}")
+                return init_exact
+            confirmed_one = bool(not init_errs) and all(
+                blk is not None
+                and self._qty_matches((blk.find('input', attrs={'name': name}) or {}).get('value'), 1)
+                for name, blk in our_rows
+            )
+
             update_action = urljoin(self.CART_URL, cart_form.get('action', '/ua/checkout/cart/updatePost/'))
             cart_fk_input = cart_form.find('input', attrs={'name': 'form_key'})
             cart_fk = (
@@ -717,7 +902,7 @@ class NkonMonitor:
             upper_probe = random.randint(25000, 35000)
             low, high = 0, upper_probe
             iters = 0
-            MAX_ITERS = 18
+            MAX_ITERS = 20
             bracketed_high = False
 
             self._human_cart_pause("initial")
@@ -792,8 +977,38 @@ class NkonMonitor:
                         if cand <= 1:
                             logger.info(f"  ✅ Знайдено точний залишок (кошик, крок {iters}): 0")
                             return 0
+            elif prefer_small_probe and not (prev_stock and prev_stock > 100):
+                # Case B1: товар із застереженням/недоліками - зазвичай мала партія,
+                # тому крокуємо від малого вгору: (1 ->) 5 -> 10 -> 100 -> 1000 -> upper_probe
+                if confirmed_one:
+                    low = 1
+                    ladder = (5, 10, 100, 1000, upper_probe)
+                else:
+                    ladder = (1, 5, 10, 100, 1000, upper_probe)
+
+                for idx, probe in enumerate(ladder):
+                    if idx > 0:
+                        self._human_cart_pause("step")
+                    iters += 1
+                    exact, too_high = _update_cart_qty(probe)
+                    if exact is not None:
+                        logger.info(f"  ✅ Знайдено точний залишок (кошик, крок {iters}): {exact}")
+                        return exact
+                    if too_high:
+                        high = probe
+                        bracketed_high = True
+                        if probe <= 1:
+                            logger.info(f"  ✅ Знайдено точний залишок (кошик, крок {iters}): 0")
+                            return 0
+                        break
+                    low = probe
+                    if probe >= upper_probe:
+                        logger.info(f"  ✅ Залишок >= {upper_probe} шт.")
+                        return upper_probe
             else:
                 # Case B: preorder або холодний старт без prev_stock
+                if confirmed_one:
+                    low = 1
                 iters += 1
                 exact, too_high = _update_cart_qty(upper_probe)
                 if exact is not None:
@@ -1214,6 +1429,31 @@ class NkonMonitor:
         }
     
 
+    def _build_frozen_previous_snapshot(self, rec_products: List[Dict], rec_min_ah: int) -> Dict:
+        """
+        Формує знімок попереднього стану (без секцій змін) для фіксації дельт залишків
+        у старому повідомленні last_nc_id перед відправкою нового повідомлення про зміни.
+        """
+        current_by_key = {f"{p['link']}_{p.get('capacity', '0')}": p for p in rec_products}
+        frozen_items = []
+        for key, prev_prod in self.previous_state.items():
+            if not isinstance(prev_prod, dict):
+                continue
+            if (prev_prod.get('capacity') or 0) < rec_min_ah:
+                continue
+            item_copy = copy.deepcopy(prev_prod)
+            curr_prod = current_by_key.get(key)
+            if curr_prod is not None and curr_prod.get('real_stock') is not None:
+                item_copy['real_stock'] = curr_prod['real_stock']
+            frozen_items.append(item_copy)
+        return {
+            'new': [],
+            'removed': [],
+            'price_changes': [],
+            'status_changes': [],
+            'current': frozen_items,
+        }
+
     def run(self, dry_run: bool = False, force_notify: bool = False, no_db: bool = False, no_fetch: bool = False, no_graphs: bool = False, force_stock: bool = False, reanchor: bool = False):
         """
         Основний цикл моніторингу
@@ -1334,6 +1574,18 @@ class NkonMonitor:
                             except Exception as fetch_err:
                                 logger.warning(f"Не вдалося завантажити сторінку товару {p['link']}: {str(fetch_err).splitlines()[0]}")
 
+                            key = f"{p['link']}_{p.get('capacity', '0')}"
+                            old_p = self.previous_state.get(key)
+
+                            # 0. Застереження про пошкодження/недоліки з обов'язкових опцій
+                            if product_html:
+                                warning = self._extract_product_condition_warning(product_html)
+                                if warning:
+                                    p['condition_warning'] = warning
+                                    logger.info(f"  ⚠️ Виявлено застереження/недоліки ({warning}): {p['name']}")
+                            elif old_p and old_p.get('condition_warning'):
+                                p['condition_warning'] = old_p['condition_warning']
+
                             # 1. Дата доставки (з уже завантаженого HTML)
                             if effective_fetch_dates:
                                 date = self._fetch_delivery_date_details(p['link'], driver=self._driver, html=product_html)
@@ -1359,6 +1611,7 @@ class NkonMonitor:
                                     prev_stock=prev_stock,
                                     product_html=product_html,
                                     stock_status=p['stock_status'],
+                                    prefer_small_probe=bool(p.get('condition_warning')),
                                 )
                                 if stock is not None:
                                     p['real_stock'] = stock
@@ -1475,10 +1728,12 @@ class NkonMonitor:
                     last_nc_id = old_nc_msgs.get(msg_key)
 
                     if msg_ch:
-                        # Зафіксувати дельти у старому повідомленні
+                        # Зафіксувати дельти у старому повідомленні (лише попередні товари, без секцій змін)
                         if last_nc_id and not dry_run:
-                            msg_upd = self.telegram.format_telegram_message(rec_changes, include_unchanged=True, is_update=True, show_stock_diffs=True, msg_key=msg_key, header_link=header_link, footer_links=footer_links, stock_cumulative_diffs=self.stock_cumulative_diffs)
-                            self.telegram.edit_telegram_message(chat_id, last_nc_id, msg_upd)
+                            frozen_prev = self._build_frozen_previous_snapshot(rec_products, rec_min_ah)
+                            msg_upd = self.telegram.format_telegram_message(frozen_prev, include_unchanged=True, is_update=True, show_stock_diffs=True, msg_key=msg_key, header_link=header_link, footer_links=footer_links, stock_cumulative_diffs=self.stock_cumulative_diffs)
+                            if msg_upd:
+                                self.telegram.edit_telegram_message(chat_id, last_nc_id, msg_upd)
                         
                         # Скидаємо лічильники ТІЛЬКИ ПІСЛЯ оновлення старого (як контрольна точка)
                         self.stock_cumulative_diffs[msg_key] = {}
@@ -1502,14 +1757,14 @@ class NkonMonitor:
                     
                     elif reason == "heartbeat" or reason == "force-notify":
                         logger.info(f"🔔 Heartbeat/Force для {msg_key}")
+                        no_changes_only = {'new': [], 'removed': [], 'price_changes': [], 'status_changes': [], 'current': rec_changes['current']}
                         if last_nc_id and not dry_run:
-                            msg_upd = self.telegram.format_telegram_message(rec_changes, include_unchanged=True, is_update=True, show_stock_diffs=True, msg_key=msg_key, header_link=header_link, footer_links=footer_links, stock_cumulative_diffs=self.stock_cumulative_diffs)
+                            msg_upd = self.telegram.format_telegram_message(no_changes_only, include_unchanged=True, is_update=True, show_stock_diffs=True, msg_key=msg_key, header_link=header_link, footer_links=footer_links, stock_cumulative_diffs=self.stock_cumulative_diffs)
                             self.telegram.edit_telegram_message(chat_id, last_nc_id, msg_upd)
                         
                         self.stock_cumulative_diffs[msg_key] = {}
                         if not dry_run: time.sleep(2)
                         
-                        no_changes_only = {'new': [], 'removed': [], 'price_changes': [], 'status_changes': [], 'current': rec_changes['current']}
                         msg_hb = self.telegram.format_telegram_message(no_changes_only, include_unchanged=True, is_update=False, show_stock_diffs=False, unchanged_header="Новий стан", msg_key=msg_key, header_link=header_link, footer_links=footer_links, stock_cumulative_diffs=self.stock_cumulative_diffs)
                         sent_hb = self.telegram.send_telegram_message(msg_hb, chat_ids={chat_id}, thread_id=thread_id, dry_run=dry_run, disable_notification=False)
                         self.last_notification_time = datetime.now()
