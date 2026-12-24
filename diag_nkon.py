@@ -14,6 +14,7 @@ import sys
 from bs4 import BeautifulSoup
 
 import settings
+from proxy_manager import ProxyConfigError, load_proxy_file, resolve_run_proxy
 
 
 def _run_cmd(cmd):
@@ -44,7 +45,19 @@ def main():
     print("=== NKON Diagnostic ===")
     print(f"Python: {sys.version.split()[0]}")
     print(f"NKON_URL: {settings.NKON_URL}")
-    print(f"PROXY configured: {bool(settings.PROXY_HOST and settings.PROXY_PORT)} (auth={bool(settings.PROXY_USER)})")
+    print(f"PROXY (env) configured: {bool(settings.PROXY_HOST and settings.PROXY_PORT)} (auth={bool(settings.PROXY_USER)})")
+    proxy_file = getattr(settings, "PROXY_LIST_FILE", "proxies.txt")
+    if proxy_file and os.path.exists(proxy_file):
+        try:
+            entries = load_proxy_file(proxy_file)
+            print(f"PROXY_LIST_FILE ({proxy_file}): {len(entries)} active proxies (syntax OK)")
+        except ProxyConfigError as cfg_err:
+            print(f"PROXY_LIST_FILE ({proxy_file}): SYNTAX ERROR ({len(cfg_err.errors)}):")
+            for err_line in cfg_err.errors[:10]:
+                print(f"  - {err_line}")
+            sys.exit(2)
+    else:
+        print(f"PROXY_LIST_FILE ({proxy_file}): not found (using env proxy / direct)")
 
     for chrome_bin in ("google-chrome", "chromium", "chromium-browser"):
         path = shutil.which(chrome_bin)
@@ -67,12 +80,13 @@ def main():
         print("\nnkon_monitor.log: not found")
 
     url = settings.NKON_URL
-    proxy = None
-    if settings.PROXY_HOST and settings.PROXY_PORT:
-        if settings.PROXY_USER and settings.PROXY_PASS:
-            proxy = f"http://{settings.PROXY_USER}:{settings.PROXY_PASS}@{settings.PROXY_HOST}:{settings.PROXY_PORT}"
-        else:
-            proxy = f"http://{settings.PROXY_HOST}:{settings.PROXY_PORT}"
+    proxy, proxy_display, proxy_failures = resolve_run_proxy(persist_last=False)
+    if proxy_display:
+        print(f"Active proxy for probes: {proxy_display}")
+    elif proxy_failures:
+        print(f"Active proxy for probes: direct fallback (failed: {len(proxy_failures)})")
+    else:
+        print("Active proxy for probes: direct (no proxy)")
     proxies = {"http": proxy, "https": proxy} if proxy else None
 
     print("\n--- Transport probes ---")

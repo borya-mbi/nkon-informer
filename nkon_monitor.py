@@ -24,7 +24,8 @@ from bs4 import BeautifulSoup
 
 import settings
 from db_manager import HistoryDB
-from fetcher import CurlCffiRoute, FetchError, _proxy_url, build_fetcher
+from fetcher import CurlCffiRoute, FetchError, build_fetcher
+from proxy_manager import ProxyConfigError, check_proxy, load_proxy_file, resolve_run_proxy
 from utils import clean_price, extract_capacity, shorten_name, mask_sensitive, extract_grade
 from telegram_notifier import TelegramNotifier
 try:
@@ -101,8 +102,10 @@ class NkonMonitor:
             
         self.session = requests.Session()
         
-        # Налаштування проксі для requests
-        if settings.PROXY_HOST and settings.PROXY_PORT:
+        # Налаштування legacy-проксі для requests (Telegram лишаємо напряму, якщо є файл ротації проксі)
+        proxy_list_file = getattr(settings, 'PROXY_LIST_FILE', 'proxies.txt')
+        has_proxy_list = bool(proxy_list_file and os.path.exists(proxy_list_file))
+        if settings.PROXY_HOST and settings.PROXY_PORT and not has_proxy_list:
             proxy_url = f"http://{settings.PROXY_HOST}:{settings.PROXY_PORT}"
             if settings.PROXY_USER and settings.PROXY_PASS:
                 proxy_url = f"http://{settings.PROXY_USER}:{settings.PROXY_PASS}@{settings.PROXY_HOST}:{settings.PROXY_PORT}"
@@ -117,6 +120,8 @@ class NkonMonitor:
         self.last_raw_item_count = 0
         self.last_catalog_has_empty_notice = False
         self.last_fetch_via = None
+        self._active_proxy: Optional[str] = None
+        self._active_proxy_display: Optional[str] = None
         self._driver = None
         self._driver_error = None
         self.fetcher = None
@@ -296,7 +301,7 @@ class NkonMonitor:
     def fetch_page(self, url: str) -> str:
         """Завантаження сторінки через ланцюг маршрутів (curl_cffi -> curl -> selenium)."""
         if self.fetcher is None:
-            self.fetcher = build_fetcher(self._get_driver, wait_class='product-item')
+            self.fetcher = build_fetcher(self._get_driver, wait_class='product-item', proxy=self._active_proxy)
         page = self.fetcher.get(url, validate=self._validate_catalog_html, wait_class='product-item')
         self.last_fetch_via = page.via
         self.last_catalog_has_empty_notice = self._is_empty_catalog_notice(page.html)
@@ -366,7 +371,7 @@ class NkonMonitor:
             via = "cached"
             if html is None:
                 if self.fetcher is None:
-                    self.fetcher = build_fetcher(self._get_driver, wait_class='ampreorder-observed')
+                    self.fetcher = build_fetcher(self._get_driver, wait_class='ampreorder-observed', proxy=self._active_proxy)
                 page = self.fetcher.get(url, wait_class='ampreorder-observed')
                 html = page.html
                 via = page.via
@@ -508,7 +513,7 @@ class NkonMonitor:
                     return route.session
         from curl_cffi import requests as cffi_requests
         sess = cffi_requests.Session(impersonate='chrome')
-        proxy = _proxy_url()
+        proxy = self._active_proxy
         if proxy:
             sess.proxies = {'http': proxy, 'https': proxy}
         return sess
@@ -1200,9 +1205,39 @@ class NkonMonitor:
 
         self._driver = None
         self._driver_error = None
-        self.fetcher = build_fetcher(self._get_driver, wait_class='product-item')
+        self._active_proxy = None
+        self._active_proxy_display = None
         products = []
         try:
+            if not no_fetch:
+                try:
+                    proxy_url, proxy_display, proxy_failures = resolve_run_proxy(persist_last=not dry_run)
+                except ProxyConfigError as cfg_err:
+                    for err_line in cfg_err.errors:
+                        logger.error(f"❌ {err_line}")
+                    self._abort_run(
+                        f"Помилка синтаксису у файлі проксі ({cfg_err.file_path}): {'; '.join(cfg_err.errors[:5])}",
+                        dry_run=dry_run,
+                    )
+                    raise
+
+                if proxy_url is None and proxy_failures:
+                    logger.warning(
+                        f"⚠️ Усі перевірені проксі ({len(proxy_failures)}) не відповідають — працюємо без проксі (напряму)."
+                    )
+                    self._notify_admin(
+                        f"Усі перевірені проксі ({len(proxy_failures)}) не відповідають, працюємо без проксі: "
+                        f"{'; '.join(proxy_failures[:4])}",
+                        dry_run=dry_run,
+                    )
+                self._active_proxy = proxy_url
+                self._active_proxy_display = proxy_display
+
+            self.fetcher = build_fetcher(
+                self._get_driver,
+                wait_class='product-item',
+                proxy=self._active_proxy,
+            )
             if not no_fetch:
                 # Завантаження сторінок з пагінацією (HTTP-first, Selenium лише fallback)
                 url = settings.NKON_URL
@@ -1546,6 +1581,8 @@ class NkonMonitor:
             logger.info("Моніторинг завершено успішно")
             logger.info("=" * 60)
 
+        except ProxyConfigError:
+            raise
         except Exception as e:
             error_msg = f"❌ *КРИТИЧНА ПОМИЛКА МОНІТОРИНГУ*\n\n"
             error_msg += f"Тип: `{type(e).__name__}`\n"
@@ -1677,8 +1714,45 @@ def main():
                         help='Надіслати ручне оголошення без звуку')
     parser.add_argument('--reanchor', action='store_true',
                         help='Примусово переякорити статусні повідомлення "Без змін" у кінець чату (видалити старе і надіслати нове)')
+    parser.add_argument('--check-proxies', action='store_true',
+                        help='Перевірити синтаксис і працездатність усіх активних проксі з PROXY_LIST_FILE без зміни state.json')
     
     args = parser.parse_args()
+
+    if args.check_proxies:
+        proxy_file = getattr(settings, 'PROXY_LIST_FILE', 'proxies.txt')
+        if not proxy_file or not os.path.exists(proxy_file):
+            print(f"Файл проксі не знайдено: {proxy_file}")
+            print("Скопіюйте proxies.example.txt -> proxies.txt та додайте адреси.")
+            sys.exit(0)
+        try:
+            entries = load_proxy_file(
+                proxy_file,
+                default_user=getattr(settings, 'PROXY_USER', ''),
+                default_pass=getattr(settings, 'PROXY_PASS', ''),
+            )
+        except ProxyConfigError as cfg_err:
+            print(f"❌ Помилка синтаксису у {cfg_err.file_path}:")
+            for err_line in cfg_err.errors:
+                print(f"  - {err_line}")
+            sys.exit(2)
+
+        if not entries:
+            print(f"ℹ️ У {proxy_file} немає активних проксі (усі рядки закоментовані або файл порожній).")
+            sys.exit(0)
+
+        print(f"Перевірка {len(entries)} активних проксі з {proxy_file} (URL: {settings.PROXY_CHECK_URL}, timeout: {settings.PROXY_CHECK_TIMEOUT}s)...")
+        ok_count = 0
+        for entry in entries:
+            t0 = time.monotonic()
+            ok, detail = check_proxy(entry)
+            elapsed = time.monotonic() - t0
+            mark = "OK  " if ok else "FAIL"
+            if ok:
+                ok_count += 1
+            print(f"  [{mark}] {entry.display} ({elapsed:.2f}s) - {detail}")
+        print(f"\nПідсумок: {ok_count}/{len(entries)} працюють.")
+        sys.exit(0 if ok_count > 0 else 1)
     
     monitor = NkonMonitor()
 
@@ -1696,7 +1770,10 @@ def main():
         )
         return
 
-    monitor.run(dry_run=args.dry_run, force_notify=args.force_notify, no_db=args.no_db, no_fetch=args.no_fetch, no_graphs=args.no_graphs, force_stock=args.force_stock, reanchor=args.reanchor)
+    try:
+        monitor.run(dry_run=args.dry_run, force_notify=args.force_notify, no_db=args.no_db, no_fetch=args.no_fetch, no_graphs=args.no_graphs, force_stock=args.force_stock, reanchor=args.reanchor)
+    except ProxyConfigError:
+        sys.exit(2)
 
 
 if __name__ == '__main__':

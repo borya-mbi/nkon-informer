@@ -20,6 +20,8 @@ HANDOFF.md
 debug/
 empty_runs.txt
 last_alert.txt
+proxies.txt
+last_proxy.txt
 proxy_auth_plugin.zip
 *.bak
 

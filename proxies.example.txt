@@ -1,0 +1,21 @@
+# Приклад файлу ротації проксі для nkon-informer
+# Скопіюйте як proxies.txt (файл proxies.txt додано в .gitignore).
+#
+# Порожні рядки та коментарі (# ...) ігноруються — будь-який проксі можна
+# тимчасово вимкнути, просто додавши '#' на початку рядка.
+#
+# Підтримувані формати:
+#   1) host:port                        (бере PROXY_USER/PROXY_PASS із .env)
+#   2) scheme://host:port               (http, https, socks5, socks5h; auth із .env)
+#   3) host:port:user:pass              (власна авторизація для рядка)
+#   4) user:pass@host:port              (власна авторизація для рядка)
+#   5) scheme://user:pass@host:port     (повний URL)
+
+# 1. Спільна авторизація з .env (PROXY_USER / PROXY_PASS):
+# 203.0.113.10:8080
+# 203.0.113.11:8080  # коментар у кінці рядка
+# socks5://203.0.113.12:1080
+
+# 2. Індивідуальна авторизація:
+# 203.0.113.13:8080:myuser:mypassword
+# http://myuser:mypassword@203.0.113.14:8080

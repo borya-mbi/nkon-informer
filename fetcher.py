@@ -20,6 +20,8 @@ import settings
 
 logger = logging.getLogger(__name__)
 
+_UNSET = object()
+
 STRICT_BLOCK_MARKERS = (
     "cf-browser-verification",
     "<title>just a moment",
@@ -104,13 +106,14 @@ class CurlCffiRoute:
 
     name = "curl_cffi"
 
-    def __init__(self, impersonate: str = "chrome", timeout: float = 30.0):
+    def __init__(self, impersonate: str = "chrome", timeout: float = 30.0, proxy=_UNSET):
         from curl_cffi import requests as cffi_requests
 
         self.session = cffi_requests.Session(impersonate=impersonate)
-        proxy = _proxy_url()
-        if proxy:
-            self.session.proxies = {"http": proxy, "https": proxy}
+        resolved_proxy = _proxy_url() if proxy is _UNSET else proxy
+        self.proxy = resolved_proxy
+        if resolved_proxy:
+            self.session.proxies = {"http": resolved_proxy, "https": resolved_proxy}
         self.timeout = timeout
 
     def get(self, url: str) -> Page:
@@ -128,11 +131,12 @@ class SystemCurlRoute:
 
     name = "curl"
 
-    def __init__(self, timeout: float = 30.0):
+    def __init__(self, timeout: float = 30.0, proxy=_UNSET):
         self.curl_bin = shutil.which("curl")
         if not self.curl_bin:
             raise RuntimeError("curl binary not found in PATH")
         self.timeout = int(timeout)
+        self.proxy = _proxy_url() if proxy is _UNSET else proxy
 
     def get(self, url: str) -> Page:
         marker = "__NKON_HTTP_CODE__"
@@ -150,7 +154,7 @@ class SystemCurlRoute:
             url,
         ]
         env = None
-        proxy = _proxy_url()
+        proxy = self.proxy
         if proxy:
             # Через змінні середовища, а не -x: так пароль не видно в `ps` і в логах помилок.
             env = dict(os.environ, https_proxy=proxy, http_proxy=proxy)
@@ -165,7 +169,13 @@ class SystemCurlRoute:
         )
         if proc.returncode != 0:
             err = (proc.stderr or "").strip().splitlines()
-            raise RuntimeError(err[0] if err else f"curl exited with {proc.returncode}")
+            msg = err[0] if err else f"curl exited with {proc.returncode}"
+            try:
+                from proxy_manager import scrub_credentials
+                msg = scrub_credentials(msg)
+            except Exception:
+                pass
+            raise RuntimeError(msg)
         output = proc.stdout or ""
         status = 200
         html = output
@@ -216,11 +226,13 @@ class ChainedFetcher:
         limiter: Optional[RateLimiter] = None,
         retries: int = 2,
         backoff_s: float = 1.5,
+        proxy: Optional[str] = None,
     ):
         self.routes = routes
         self.limiter = limiter or RateLimiter(base_delay=settings.DETAIL_FETCH_DELAY)
         self.retries = max(1, int(retries))
         self.backoff_s = max(0.1, float(backoff_s))
+        self.proxy = proxy
 
     def get(
         self,
@@ -270,17 +282,22 @@ class ChainedFetcher:
         raise FetchError("all routes failed: " + "; ".join(failures))
 
 
-def build_fetcher(driver_factory: Optional[Callable] = None, wait_class: Optional[str] = None) -> ChainedFetcher:
+def build_fetcher(
+    driver_factory: Optional[Callable] = None,
+    wait_class: Optional[str] = None,
+    proxy=_UNSET,
+) -> ChainedFetcher:
     raw_chain = getattr(settings, "NKON_TRANSPORT_CHAIN", None) or os.getenv("NKON_TRANSPORT_CHAIN", "curl_cffi,curl,selenium")
     names = [n.strip().lower() for n in raw_chain.split(",") if n.strip()]
+    resolved_proxy = _proxy_url() if proxy is _UNSET else proxy
 
     routes = []
     for name in names:
         try:
             if name == "curl_cffi":
-                routes.append(CurlCffiRoute())
+                routes.append(CurlCffiRoute(proxy=resolved_proxy))
             elif name == "curl":
-                routes.append(SystemCurlRoute())
+                routes.append(SystemCurlRoute(proxy=resolved_proxy))
             elif name == "selenium" and driver_factory is not None:
                 routes.append(SeleniumRoute(driver_factory, wait_class=wait_class))
         except Exception as exc:
@@ -291,4 +308,5 @@ def build_fetcher(driver_factory: Optional[Callable] = None, wait_class: Optiona
         limiter=RateLimiter(base_delay=settings.DETAIL_FETCH_DELAY),
         retries=2,
         backoff_s=1.5,
+        proxy=resolved_proxy,
     )
